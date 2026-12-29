@@ -174,6 +174,7 @@ class SDQSplitEngramStore:
         ssd_path: Path,
         d_head: int,
         owns_temp_file: bool = False,
+        in_ram_residual_buf: Optional[np.ndarray] = None,
     ):
         self.packed_q2 = packed_q2
         self.base_scale = base_scale
@@ -186,12 +187,15 @@ class SDQSplitEngramStore:
         self.k_outliers = int(outlier_idx.shape[1])
         self.ssd_row_bytes = 2 + (self.d_head // 2)
         self._owns_temp_file = owns_temp_file
+        self.in_ram_residual_buf = in_ram_residual_buf  # Zero-syscall RAM fastpath when Mac Studio has spare RAM!
 
-        self._fd = os.open(str(self.ssd_path), os.O_RDONLY)
-        try:
-            fcntl.fcntl(self._fd, F_NOCACHE, 1)
-        except OSError:
-            pass
+        self._fd = -1
+        if self.in_ram_residual_buf is None:
+            self._fd = os.open(str(self.ssd_path), os.O_RDONLY)
+            try:
+                fcntl.fcntl(self._fd, F_NOCACHE, 1)
+            except OSError:
+                pass
 
         # Workspace Zipf hot-pinned residuals & speculative lookahead prefetch cache:
         self.zipf_hot_cache: Dict[int, np.ndarray] = {}
@@ -216,6 +220,7 @@ class SDQSplitEngramStore:
         weights: np.ndarray,
         ssd_path: Optional[Path] = None,
         k_outliers: int = 6,
+        keep_residuals_in_ram: bool = False,
     ) -> "SDQSplitEngramStore":
         """
         Bit-packs a `[num_rows, d_head]` floating-point Engram/PLE table into the `~2.45-bit`
@@ -272,7 +277,14 @@ class SDQSplitEngramStore:
         row_buf = np.empty((n_rows, 2 + d_head // 2), dtype=np.uint8)
         row_buf[:, :2] = r_sc.view(np.uint8)
         row_buf[:, 2:] = packed_r4
-        target_path.write_bytes(row_buf.tobytes())
+        if keep_residuals_in_ram:
+            # Spare-RAM fastpath (~6.5 bits/dim total = 2.46x smaller than FP16, 0 NVMe syscalls!):
+            owns_tmp = False
+            target_path = Path(ssd_path) if ssd_path is not None else Path("/dev/null")
+            in_ram_buf = row_buf
+        else:
+            target_path.write_bytes(row_buf.tobytes())
+            in_ram_buf = None
 
         return cls(
             packed_q2=packed_q2,
@@ -283,6 +295,7 @@ class SDQSplitEngramStore:
             ssd_path=target_path,
             d_head=d_head,
             owns_temp_file=owns_tmp,
+            in_ram_residual_buf=in_ram_buf,
         )
 
     def lookup_ram_base(self, row_ids: np.ndarray) -> np.ndarray:
@@ -308,9 +321,14 @@ class SDQSplitEngramStore:
         cached = self.zipf_hot_cache.get(rid)
         if cached is not None:
             return cached
-        raw = os.pread(self._fd, self.ssd_row_bytes, rid * self.ssd_row_bytes)
-        sc = float(np.frombuffer(raw[:2], dtype=np.float16)[0])
-        pk = np.frombuffer(raw[2:], dtype=np.uint8)
+        if self.in_ram_residual_buf is not None:
+            raw_arr = self.in_ram_residual_buf[rid]
+            sc = float(raw_arr[:2].view(np.float16)[0])
+            pk = raw_arr[2:]
+        else:
+            raw = os.pread(self._fd, self.ssd_row_bytes, rid * self.ssd_row_bytes)
+            sc = float(np.frombuffer(raw[:2], dtype=np.float16)[0])
+            pk = np.frombuffer(raw[2:], dtype=np.uint8)
         out = np.empty(self.d_head, dtype=np.float32)
         out[0::2] = ((pk & 0x0F).astype(np.float32) - 8.0) * sc
         out[1::2] = (((pk >> 4) & 0x0F).astype(np.float32) - 8.0) * sc

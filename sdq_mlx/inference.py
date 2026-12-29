@@ -1017,7 +1017,7 @@ class SparseGroup64Linear(nn.Module):
         base_qlinear: nn.QuantizedLinear,
         zero_threshold: float = 1e-3,
         auto_bypass_dense: bool = True,
-        min_skip_fraction: float = 0.45,
+        min_skip_fraction: float = 0.48,
         calibration_steps: int = 2,
     ):
         super().__init__()
@@ -1037,7 +1037,11 @@ class SparseGroup64Linear(nn.Module):
             return self.base(x)
         if self._sparse_fastpath_locked or not self.auto_bypass_dense:
             out, num_act = group64_zero_skip_q4_gemv_metal(
-                x, self.base, zero_threshold=self.zero_threshold, auto_bypass_dense=False
+                x,
+                self.base,
+                zero_threshold=self.zero_threshold,
+                auto_bypass_dense=False,
+                return_exact_active_count=False,
             )
             self.last_num_active = num_act
             return out

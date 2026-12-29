@@ -680,3 +680,52 @@ def test_openai_compatible_server_and_finetune_loader(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_auto_mode_finetune_and_in_ram_engram_fastpath(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from sdq_mlx import SDQSplitEngramStore
+    from sdq_mlx.cli import cmd_finetune
+
+    # 1. Verify SDQSplitEngramStore `keep_residuals_in_ram=True` performs 0 disk syscalls (`_fd == -1`):
+    w = np.random.randn(256, 128).astype(np.float32) * 0.2
+    store_ram = SDQSplitEngramStore.build_from_weights(w, keep_residuals_in_ram=True)
+    assert store_ram._fd == -1 and store_ram.in_ram_residual_buf is not None
+    ids = np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.int32)
+    delta, reads, _ = store_ram.fetch_residuals_for_active_steps(ids, np.array([True, False]))
+    assert reads == 4 and delta.shape == (2, 4, 128)
+    store_ram.close()
+
+    # 2. Verify `cmd_finetune` with `mode="auto"` automatically detects that Qwen3.5's hybrid
+    #    GatedDeltaNet Metal CustomKernel lacks a backward VJP in stock MLX and seamlessly falls back to `sdq`!
+    jf = tmp_path / "auto_ft.jsonl"
+    jf.write_text(
+        "\n".join(
+            json.dumps({"messages": [{"role": "user", "content": f"Rule {i}: use F_NOCACHE on NVMe shards."}, {"role": "assistant", "content": f"Confirmed rule {i}: fcntl F_NOCACHE prevents UBC eviction."}]})
+            for i in range(6)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    out_st = tmp_path / "auto_lora.safetensors"
+    summary = cmd_finetune(
+        SimpleNamespace(
+            model="mlx-community/Qwen3.5-0.8B-4bit",
+            data=str(jf),
+            output=str(out_st),
+            mode="auto",
+            steps=4,
+            rank=4,
+            probes=4,
+            lr=1.5e-3,
+            sigma=1e-4,
+            seq_len=64,
+            val_split=0.2,
+            eval_every=2,
+            targets="q_proj,v_proj",
+            json_out=None,
+        )
+    )
+    assert summary["selected_mode"] == "sdq"
+    assert "customkernel" in summary["fallback_reason"].lower() or "vjp" in summary["fallback_reason"].lower()
+    assert out_st.is_file() and out_st.stat().st_size > 1000

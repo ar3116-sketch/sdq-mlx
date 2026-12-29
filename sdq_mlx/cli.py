@@ -328,9 +328,16 @@ def _load_finetune_token_sequences(data_path: Path, tokenizer, seq_len: int) -> 
 
 def cmd_finetune(args) -> Dict:
     """
-    Swap-free O(1)-depth 4-bit LoRA fine-tuning CLI for 16GB/24GB+ Apple Silicon Macs.
+    Adaptive Swap-Free 4-Bit LoRA Fine-Tuning CLI (`--mode auto|sdq|qlora`):
+      - `auto` (default): Estimates QLoRA O(L) activation tape against Apple Silicon Unified Memory
+        headroom (`max_recommended_working_set_size`). Runs fast exact AdamW QLoRA backprop when it
+        fits comfortably in RAM (never slower than stock MLX!), and automatically switches to
+        `O(1)`-Depth Layer-Streaming SDQ (~300 MB flat step delta) when backprop would OOM/swap!
+      - `sdq`: Forces `O(1)`-Depth Layer-Streaming SDQ forward-only training.
+      - `qlora`: Forces standard MLX autograd backpropagation on the attached LoRA bank.
     """
     _inject_ssl()
+    import mlx.optimizers as optim
     from mlx_lm import load
     from .bleeding_edge import register_bleeding_edge_mlx_models
     from .inference import attach_multi_lora_bank
@@ -347,16 +354,23 @@ def cmd_finetune(args) -> Dict:
         alpha=float(args.rank * 2),
         target_proj_names=targets,
     )
-    trainer = SDQLLMTrainer(
-        model,
-        ctrl,
-        slot=0,
-        mode="sdq_split",
-        sigma=args.sigma,
-        lr=args.lr,
-        num_probes=args.probes,
-        antithetic=True,
-    )
+    mx.eval(model.parameters())
+
+    dev = mx.device_info()
+    max_ws_mb = float(dev.get("max_recommended_working_set_size", dev.get("memory_size", 16 * 1024**3))) / (1024**2)
+    model_active_mb = mx.get_active_memory() / (1024**2)
+    n_layers = len(getattr(getattr(model, "model", model), "layers", [])) or 24
+    hidden_sz = int(getattr(getattr(model, "args", None), "hidden_size", 2048) or 2048)
+    est_qlora_tape_mb = (n_layers * args.seq_len * hidden_sz * 24.0) / (1024**2) + 350.0
+    headroom_mb = max_ws_mb - model_active_mb
+
+    chosen_mode = args.mode
+    if chosen_mode == "auto":
+        # Leave 1.5 GB safety cushion below macOS wired working-set ceiling to guarantee zero swap:
+        if est_qlora_tape_mb + 1536.0 <= headroom_mb:
+            chosen_mode = "qlora"
+        else:
+            chosen_mode = "sdq"
 
     windows = _load_finetune_token_sequences(Path(args.data), tokenizer, seq_len=args.seq_len)
     if len(windows) >= 4 and args.val_split > 0:
@@ -377,13 +391,57 @@ def cmd_finetune(args) -> Dict:
             losses.append(float(ce.item()))
         return float(np.mean(losses))
 
+    fallback_reason: str = ""
+    optimizer = None
+    loss_and_grad_fn = None
+    trainer = None
+
+    if chosen_mode == "qlora":
+        for _, m in ctrl.modules:
+            m.mark_slot_active(0, True)
+        ctrl.set_active_slot(0)
+        model.freeze()
+        for _, mod in ctrl.modules:
+            mod.unfreeze(keys=["A_bank", "B_bank"])
+        optimizer = optim.AdamW(learning_rate=min(args.lr, 5e-4))
+        loss_and_grad_fn = nn.value_and_grad(
+            model,
+            lambda mdl, inp, tgt: mx.mean(nn.losses.cross_entropy(mdl(inp).astype(mx.float32), tgt)),
+        )
+        # Verify model supports VJP backprop (hybrid models like Qwen3.5 use forward-only Metal
+        # CustomKernels in GatedDeltaNet where stock MLX raises `[Primitive::vjp] Not implemented for CustomKernel`!):
+        if args.mode == "auto":
+            try:
+                probe_arr = mx.array([train_wins[0][:16]], dtype=mx.int32)
+                lv_p, gr_p = loss_and_grad_fn(model, probe_arr[:, :-1], probe_arr[:, 1:])
+                mx.eval(lv_p, gr_p)
+                del lv_p, gr_p
+            except Exception as exc:
+                if "vjp" in str(exc).lower() or "customkernel" in str(exc).lower():
+                    chosen_mode = "sdq"
+                    fallback_reason = f"Stock MLX backprop unsupported on this architecture ({exc}); auto-switched to forward-only SDQ"
+                    print(f"  [auto] {fallback_reason}")
+                else:
+                    raise
+
+    if chosen_mode == "sdq":
+        trainer = SDQLLMTrainer(
+            model,
+            ctrl,
+            slot=0,
+            mode="sdq_split",
+            sigma=args.sigma,
+            lr=args.lr,
+            num_probes=args.probes,
+            antithetic=True,
+        )
+
     init_train = _eval_loss(train_wins)
     init_val = _eval_loss(val_wins)
-    dev = mx.device_info()
-    print(f"=== sdq-mlx O(1)-Depth 4-Bit LoRA Fine-Tuner on {dev.get('device_name')} ===")
+    print(f"=== sdq-mlx Adaptive 4-Bit LoRA Fine-Tuner [{chosen_mode.upper()} mode] on {dev.get('device_name')} ===")
     print(
-        f"  Model: {args.model} | Wrapped layers: {len(ctrl.modules)} | Rank: {args.rank} | "
-        f"Probes: {args.probes} (antithetic) | Train chunks: {len(train_wins)} | Val chunks: {len(val_wins)}"
+        f"  Model: {args.model} ({model_active_mb:.0f} MB / {max_ws_mb:.0f} MB budget, est QLoRA tape {est_qlora_tape_mb:.0f} MB) | "
+        f"Wrapped: {len(ctrl.modules)} | Rank: {args.rank}"
     )
     print(f"  Initial loss -> train: {init_train:.4f} nats | val: {init_val:.4f} nats (loaded in {time.perf_counter()-t_load0:.1f}s)")
 
@@ -392,37 +450,74 @@ def cmd_finetune(args) -> Dict:
     for step_idx in range(args.steps):
         seq = train_wins[step_idx % len(train_wins)]
         batch = mx.array([seq], dtype=mx.int32)
-        m = trainer.step(batch)
+        if chosen_mode == "qlora":
+            t_s0 = time.perf_counter()
+            base_m = mx.get_active_memory()
+            mx.reset_peak_memory()
+            l_val, grads = loss_and_grad_fn(model, batch[:, :-1], batch[:, 1:])
+            optimizer.update(model, grads)
+            mx.eval(l_val, model.parameters(), optimizer.state)
+            step_ms = (time.perf_counter() - t_s0) * 1000.0
+            clean_l = float(l_val.item())
+            act_mb = mx.get_active_memory() / (1024**2)
+            delta_mb = max(0, mx.get_peak_memory() - base_m) / (1024**2)
+            sharp_val = 0.0
+            veto_flag = False
+        else:
+            assert trainer is not None
+            m = trainer.step(batch)
+            clean_l = m.clean_loss
+            act_mb = m.active_mem_mb
+            delta_mb = m.peak_delta_mem_mb
+            step_ms = m.step_ms
+            sharp_val = m.sharpness_trace
+            veto_flag = m.vetoed
+
         should_log = (step_idx == 0) or ((step_idx + 1) % max(1, args.eval_every) == 0) or (step_idx + 1 == args.steps)
         val_l = _eval_loss(val_wins) if should_log else None
         row = {
-            "step": m.step,
-            "train_loss": round(m.clean_loss, 4),
+            "step": step_idx + 1,
+            "mode": chosen_mode,
+            "train_loss": round(clean_l, 4),
             "val_loss": round(val_l, 4) if val_l is not None else None,
-            "sharpness": round(m.sharpness_trace, 4),
-            "vetoed": m.vetoed,
-            "peak_delta_mem_mb": round(m.peak_delta_mem_mb, 2),
-            "active_mem_mb": round(m.active_mem_mb, 2),
-            "step_ms": round(m.step_ms, 1),
+            "sharpness": round(sharp_val, 4),
+            "vetoed": veto_flag,
+            "peak_delta_mem_mb": round(delta_mb, 2),
+            "active_mem_mb": round(act_mb, 2),
+            "step_ms": round(step_ms, 1),
         }
         history.append(row)
         if should_log:
             print(
-                f"  step {m.step:3d}/{args.steps} | train={m.clean_loss:.4f} | val={val_l:.4f} | "
-                f"active_ram={m.active_mem_mb:.0f} MB (+{m.peak_delta_mem_mb:.0f} MB step) | {m.step_ms:.0f} ms"
+                f"  step {step_idx + 1:3d}/{args.steps} [{chosen_mode}] | train={clean_l:.4f} | val={val_l:.4f} | "
+                f"active_ram={act_mb:.0f} MB (+{delta_mb:.0f} MB step) | {step_ms:.0f} ms"
             )
 
     total_s = time.perf_counter() - t_train0
     final_train = _eval_loss(train_wins)
     final_val = _eval_loss(val_wins)
-    nbytes = trainer.save_cartridge(args.output)
+    if trainer is not None:
+        nbytes = trainer.save_cartridge(args.output)
+    else:
+        tensors = {}
+        nbytes = 0
+        for name, mod in ctrl.modules:
+            a16 = mod.A_bank[0].astype(mx.float16)
+            b16 = mod.B_bank[0].astype(mx.float16)
+            tensors[f"{name}.lora_a"] = a16
+            tensors[f"{name}.lora_b"] = b16
+            nbytes += a16.nbytes + b16.nbytes
+        mx.save_safetensors(args.output, tensors)
+
     print(
-        f"\nSaved {nbytes / 1024:.1f} KB LoRA adapter -> {args.output} in {total_s:.1f}s "
+        f"\nSaved {nbytes / 1024:.1f} KB LoRA adapter -> {args.output} in {total_s:.1f}s [{chosen_mode}] "
         f"(train {init_train:.4f} -> {final_train:.4f}, val {init_val:.4f} -> {final_val:.4f})"
     )
     print(f"Serve immediately in Cursor / Cline / OpenAI SDK with:\n  sdq-mlx serve {args.model} --adapter {args.output}")
     summary = {
         "model": args.model,
+        "selected_mode": chosen_mode,
+        "fallback_reason": fallback_reason,
         "output": args.output,
         "adapter_kb": round(nbytes / 1024.0, 1),
         "steps": args.steps,
@@ -459,11 +554,18 @@ def main() -> None:
 
     p_ft = sub.add_parser(
         "finetune",
-        help="Swap-free O(1)-depth 4-bit LoRA fine-tuning CLI (fits larger models on 16GB/24GB Macs without OOM)",
+        help="Adaptive 4-bit LoRA fine-tuning CLI (auto-picks fast QLoRA when RAM fits, or O(1) SDQ to prevent OOM)",
     )
     p_ft.add_argument("--model", type=str, default="mlx-community/Qwen3.5-0.8B-4bit")
     p_ft.add_argument("--data", type=str, required=True, help="Path to .jsonl, text/code file, or directory")
     p_ft.add_argument("-o", "--output", type=str, default="sdq_lora_adapter.safetensors")
+    p_ft.add_argument(
+        "--mode",
+        type=str,
+        default="auto",
+        choices=("auto", "sdq", "qlora"),
+        help="auto: fast QLoRA when activation tape fits Unified Memory, O(1) SDQ when QLoRA would OOM/swap",
+    )
     p_ft.add_argument("--steps", type=int, default=40)
     p_ft.add_argument("--rank", type=int, default=8)
     p_ft.add_argument("--probes", type=int, default=8)
