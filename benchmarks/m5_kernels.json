@@ -1,0 +1,42 @@
+{
+  "device": "Apple M5",
+  "decode_scaling": {
+    "M=1": {
+      "total_ms": 0.3601,
+      "per_branch_ms": 0.3601
+    },
+    "M=2": {
+      "total_ms": 0.3722,
+      "per_branch_ms": 0.1861
+    },
+    "M=4": {
+      "total_ms": 0.3388,
+      "per_branch_ms": 0.0847
+    },
+    "M=8": {
+      "total_ms": 0.4509,
+      "per_branch_ms": 0.0564
+    },
+    "M=16": {
+      "total_ms": 0.4315,
+      "per_branch_ms": 0.027
+    },
+    "M=32": {
+      "total_ms": 0.4605,
+      "per_branch_ms": 0.0144
+    }
+  },
+  "sigma_1e6_cos": {
+    "naive_w4a16": 0.03701307371000254,
+    "sdq_split_w4a16": 0.9999999546402059,
+    "naive_mxfp4": 0.0,
+    "sdq_split_mxfp4": 0.9931281960213652
+  },
+  "outlier_1800x_normal_channel_rel_err": {
+    "naive_1row_int8": 1.0045865472085715,
+    "free_row_2slice_int8": 0.008201441061699368,
+    "free_row_3slice_int8": 3.20998096726659e-05,
+    "improvement_2slice_x": 122.48902840989479,
+    "improvement_3slice_x": 31295.71662426434
+  }
+}

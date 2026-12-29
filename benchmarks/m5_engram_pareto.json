@@ -1,0 +1,101 @@
+{
+  "gate_corr_naive2": 0.97971,
+  "gate_corr_sdq24": 0.99942,
+  "naive_2bit_cos": 0.4911,
+  "naive_4bit_cos": 0.98608,
+  "sdq_24bit_ram_only_cos": 0.93645,
+  "pareto_sdq": [
+    {
+      "tau": 0.0,
+      "ssd_skip_pct": 0.0,
+      "cosine": 0.99978
+    },
+    {
+      "tau": 0.08,
+      "ssd_skip_pct": 41.4,
+      "cosine": 0.99877
+    },
+    {
+      "tau": 0.14,
+      "ssd_skip_pct": 58.8,
+      "cosine": 0.99615
+    },
+    {
+      "tau": 0.22,
+      "ssd_skip_pct": 68.9,
+      "cosine": 0.99524
+    },
+    {
+      "tau": 0.32,
+      "ssd_skip_pct": 76.8,
+      "cosine": 0.99252
+    },
+    {
+      "tau": 0.45,
+      "ssd_skip_pct": 83.1,
+      "cosine": 0.9884
+    },
+    {
+      "tau": 0.6,
+      "ssd_skip_pct": 86.8,
+      "cosine": 0.97998
+    },
+    {
+      "tau": 0.78,
+      "ssd_skip_pct": 92.3,
+      "cosine": 0.97069
+    },
+    {
+      "tau": 1.01,
+      "ssd_skip_pct": 100.0,
+      "cosine": 0.93645
+    }
+  ],
+  "pareto_naive": [
+    {
+      "tau": 0.0,
+      "ssd_skip_pct": 0.0,
+      "cosine": 0.99712
+    },
+    {
+      "tau": 0.08,
+      "ssd_skip_pct": 5.7,
+      "cosine": 0.9968
+    },
+    {
+      "tau": 0.14,
+      "ssd_skip_pct": 32.5,
+      "cosine": 0.98017
+    },
+    {
+      "tau": 0.22,
+      "ssd_skip_pct": 57.0,
+      "cosine": 0.83682
+    },
+    {
+      "tau": 0.32,
+      "ssd_skip_pct": 72.1,
+      "cosine": 0.69954
+    },
+    {
+      "tau": 0.45,
+      "ssd_skip_pct": 82.3,
+      "cosine": 0.63149
+    },
+    {
+      "tau": 0.6,
+      "ssd_skip_pct": 87.7,
+      "cosine": 0.5889
+    },
+    {
+      "tau": 0.78,
+      "ssd_skip_pct": 95.4,
+      "cosine": 0.49691
+    },
+    {
+      "tau": 1.01,
+      "ssd_skip_pct": 100.0,
+      "cosine": 0.4911
+    }
+  ]
+}

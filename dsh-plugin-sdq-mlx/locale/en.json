@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SDQ-MLX Metal",
+    "description": "Run local Apple Silicon MLX models natively inside DeepSeek Harness with Delta-Prefill KV reuse, Zero-RAM speculative decoding, O(1) memory cartridges, and Multi-Mac RDMA mesh.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,12 @@
+- insert:
+    - id: sdq-mlx
+      name: dsh-plugin-sdq-mlx
+      config:
+        experienceMode: guided
+        defaultModel: mlx-community/Qwen3.5-0.8B-4bit
+        preloadOnStart: false
+        deltaPrefill: true
+        speculativeDecode: true
+        zeroSkipGemv: true
+        bestOf4ToolVerifier: true
+        bonjourMesh: false

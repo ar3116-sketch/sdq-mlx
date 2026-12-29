@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sdq-mlx"
+version = "0.1.0"
+description = "Split-Displacement Quantization (SDQ) & Outlier-Free Delta Inference/Training Kernels for Apple Silicon (MLX / Metal 4)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mlx>=0.30.0",
+    "mlx-lm>=0.30.0",
+    "numpy>=1.26.0",
+]
+
+[project.scripts]
+sdq-mlx = "sdq_mlx.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sdq_mlx*"]

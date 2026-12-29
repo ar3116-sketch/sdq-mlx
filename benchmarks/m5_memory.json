@@ -1,0 +1,62 @@
+{
+  "seq_len": 256,
+  "batch_size": 2,
+  "depth_sweep": [
+    {
+      "depth_layers": 4,
+      "qlora_backprop_step_delta_mb": 662.73,
+      "sdq_o1_stream_step_delta_mb": 1098.38,
+      "memory_ratio_bp_over_sdq": 0.6,
+      "qlora_ms": 40.23,
+      "sdq_ms": 370.58
+    },
+    {
+      "depth_layers": 8,
+      "qlora_backprop_step_delta_mb": 1131.96,
+      "sdq_o1_stream_step_delta_mb": 1100.81,
+      "memory_ratio_bp_over_sdq": 1.03,
+      "qlora_ms": 77.63,
+      "sdq_ms": 583.32
+    },
+    {
+      "depth_layers": 16,
+      "qlora_backprop_step_delta_mb": 1324.51,
+      "sdq_o1_stream_step_delta_mb": 1105.69,
+      "memory_ratio_bp_over_sdq": 1.2,
+      "qlora_ms": 137.19,
+      "sdq_ms": 1001.65
+    },
+    {
+      "depth_layers": 24,
+      "qlora_backprop_step_delta_mb": 1648.42,
+      "sdq_o1_stream_step_delta_mb": 1110.56,
+      "memory_ratio_bp_over_sdq": 1.48,
+      "qlora_ms": 211.14,
+      "sdq_ms": 1418.97
+    },
+    {
+      "depth_layers": 36,
+      "qlora_backprop_step_delta_mb": 1991.4,
+      "sdq_o1_stream_step_delta_mb": 1117.88,
+      "memory_ratio_bp_over_sdq": 1.78,
+      "qlora_ms": 299.78,
+      "sdq_ms": 2079.36
+    },
+    {
+      "depth_layers": 48,
+      "qlora_backprop_step_delta_mb": 2531.78,
+      "sdq_o1_stream_step_delta_mb": 1125.19,
+      "memory_ratio_bp_over_sdq": 2.25,
+      "qlora_ms": 391.69,
+      "sdq_ms": 2737.75
+    },
+    {
+      "depth_layers": 64,
+      "qlora_backprop_step_delta_mb": 2975.07,
+      "sdq_o1_stream_step_delta_mb": 1134.94,
+      "memory_ratio_bp_over_sdq": 2.62,
+      "qlora_ms": 543.14,
+      "sdq_ms": 4118.48
+    }
+  ]
+}

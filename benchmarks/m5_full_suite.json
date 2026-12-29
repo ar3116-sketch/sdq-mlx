@@ -1,0 +1,125 @@
+{
+  "hardware": {
+    "chip": "Apple M5",
+    "arch": "applegpu_g17g",
+    "ram_gb": 16,
+    "macos": "26.5.1",
+    "mlx": "0.33.0"
+  },
+  "kernels": {
+    "device": "Apple M5",
+    "decode_scaling": {
+      "M=1": {
+        "total_ms": 0.3443,
+        "per_branch_ms": 0.3443
+      },
+      "M=2": {
+        "total_ms": 0.3467,
+        "per_branch_ms": 0.1733
+      },
+      "M=4": {
+        "total_ms": 0.3675,
+        "per_branch_ms": 0.0919
+      },
+      "M=8": {
+        "total_ms": 0.3988,
+        "per_branch_ms": 0.0498
+      },
+      "M=16": {
+        "total_ms": 0.4054,
+        "per_branch_ms": 0.0253
+      },
+      "M=32": {
+        "total_ms": 0.4008,
+        "per_branch_ms": 0.0125
+      }
+    },
+    "sigma_1e6_cos": {
+      "naive_w4a16": 0.029197778052310268,
+      "sdq_split_w4a16": 0.9999999546797546,
+      "naive_mxfp4": 0.0,
+      "sdq_split_mxfp4": 0.9932285035809598
+    },
+    "outlier_1800x_normal_channel_rel_err": {
+      "naive_1row_int8": 1.0045865472085715,
+      "free_row_2slice_int8": 0.008201441061699368,
+      "free_row_3slice_int8": 3.20998096726659e-05,
+      "improvement_2slice_x": 122.48902840989479,
+      "improvement_3slice_x": 31295.71662426434
+    }
+  },
+  "group64_zero_skip_down_proj": {
+    "dense_ms": 0.6549,
+    "zero_skip_ms": 0.4933,
+    "speedup_x": 1.33,
+    "w0_skipped_pct": 75.0,
+    "cosine": 1.0
+  },
+  "temporal_delta_mxfp4": {
+    "naive_rel_err": 0.05314,
+    "delta_rel_err": 0.00138,
+    "error_reduction_x": 38.46
+  },
+  "pre_log_stft_audio": {
+    "post_log_snr_db": 9.26,
+    "pre_log_linear_snr_db": 13.96,
+    "snr_gain_db": 4.69,
+    "post_log_cosine": 0.9389,
+    "pre_log_linear_cosine": 0.981,
+    "elapsed_ms": 0.267
+  },
+  "llm_inference": {
+    "model": "mlx-community/Qwen3.5-0.8B-4bit",
+    "eager_greedy_tok_s": 177.7,
+    "compiled_greedy_tok_s": 176.0,
+    "prompt_lookup_spec_tok_s": 229.0,
+    "spec_speedup_vs_eager_x": 1.29,
+    "mean_tokens_per_pass": 1.58,
+    "exact_greedy_parity": true,
+    "pupil_5slot_mixture_tok_s": 141.3
+  },
+  "memory_scaling": {
+    "depths": [
+      4,
+      16,
+      36,
+      64
+    ],
+    "qlora_growth_mb": 2312.3,
+    "sdq_o1_growth_mb": 36.6,
+    "sweep": [
+      {
+        "depth_layers": 4,
+        "qlora_backprop_step_delta_mb": 662.73,
+        "sdq_o1_stream_step_delta_mb": 1098.38,
+        "memory_ratio_bp_over_sdq": 0.6,
+        "qlora_ms": 35.03,
+        "sdq_ms": 334.61
+      },
+      {
+        "depth_layers": 16,
+        "qlora_backprop_step_delta_mb": 1324.82,
+        "sdq_o1_stream_step_delta_mb": 1105.69,
+        "memory_ratio_bp_over_sdq": 1.2,
+        "qlora_ms": 120.64,
+        "sdq_ms": 947.89
+      },
+      {
+        "depth_layers": 36,
+        "qlora_backprop_step_delta_mb": 1992.3,
+        "sdq_o1_stream_step_delta_mb": 1117.88,
+        "memory_ratio_bp_over_sdq": 1.78,
+        "qlora_ms": 277.97,
+        "sdq_ms": 2301.4
+      },
+      {
+        "depth_layers": 64,
+        "qlora_backprop_step_delta_mb": 2975.07,
+        "sdq_o1_stream_step_delta_mb": 1134.94,
+        "memory_ratio_bp_over_sdq": 2.62,
+        "qlora_ms": 534.74,
+        "sdq_ms": 3768.49
+      }
+    ]
+  }
+}
