@@ -1,0 +1,95 @@
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\setmonofont{Menlo}[Scale=0.83]
+\usepackage{amsmath,booktabs,geometry,graphicx,hyperref}
+\geometry{letterpaper, margin=0.85in}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newenvironment{proof}{\noindent\textit{Proof.}\ }{\hfill\rule{1.25ex}{1.25ex}\par\smallskip}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Z}{\mathbf{Z}}
+\newcommand{\E}{\mathbf{E}}
+\newcommand{\defn}{\equiv}
+\newcommand{\norm}[1]{\|#1\|}
+\newcommand{\abs}[1]{|#1|}
+\newcommand{\ip}[2]{\langle #1, #2 \rangle}
+\hypersetup{
+  hidelinks,
+  pdfauthor={ar3116-sketch}
+}
+\DeclareFontShape{OMX}{cmex}{m}{n}{<-> cmex10}{}
+\DeclareFontShape{OML}{cmm}{m}{it}{<-> cmmi10}{}
+\DeclareFontShape{OMS}{cmsy}{m}{n}{<-> cmsy10}{}
+\DeclareFontShape{OT1}{cmr}{m}{n}{<-> cmr10}{}
+
+\hypersetup{pdftitle={O(1)-Depth Layer-Streaming 4-Bit Forward-Only LoRA and Hessian Safety Gates}}
+\begin{document}
+\title{\textbf{Technical Note 4: $\mathcal{O}(1)$-Depth Layer-Streaming 4-Bit Forward-Only LoRA,\\Cancellation-Free Cross-Entropy, and Free Hessian Sharpness Gates}}
+\author{\texttt{sdq-mlx} Mathematical Specification (\texttt{sdq\_mlx/trainer.py}, \texttt{sdq-mlx finetune})\\\texttt{https://github.com/ar3116-sketch/sdq-mlx}}
+\date{December 2026}
+\maketitle
+
+\begin{abstract}
+Fine-tuning a 32-to-80 layer 4-bit LLM via QLoRA backpropagation retains intermediate forward activations $\{h^{(\ell)}\}_{\ell=1}^L$ across all $L$ blocks until the backward pass unwinds, causing peak step memory to scale linearly as $\mathcal{O}(L \cdot B T D)$ and triggering macOS swap thrashing when weights already fill $75\%+$ of Unified Memory. We derive \textbf{$\mathcal{O}(1)$-Depth Layer-Streaming SDQ} (\texttt{SDQLLMTrainer} / \texttt{sdq-mlx finetune}), which streams clean and block-orthogonal perturbed states $(h_0^{(\ell)}, \delta h^{(\ell)})$ block-by-block with immediate buffer recycling (\texttt{+36.6\,MB} depth growth from $L=4 \to 64$ vs.\ \texttt{+2,312.3\,MB} for QLoRA). We prove an exact cancellation-free Cross-Entropy loss delta identity, derive a zero-extra-pass antithetic Hessian-trace veto gate, and report 36-step train/held-out-validation convergence alongside the honest wall-clock vs.\ memory trade-off against backpropagation.
+\end{abstract}
+
+\section{O(1)-Depth Layer-Streaming Memory Law and Wall-Clock Trade-Off}
+For a depth-$L$ quantized Transformer with batch size $B$, sequence length $T$, and hidden size $D$:
+\begin{align}
+  M_{\text{QLoRA}}(L) &\;=\; M_{\text{base}} + L \cdot c_{\text{act}} B T D, \\
+  M_{\text{SDQ}}(L) &\;=\; M_{\text{base}}' + c_{\text{stream}}(2P) B T D + \mathcal{O}(L \cdot r D).
+\end{align}
+At each block $\ell \in \{1,\dots,L\}$, \texttt{SDQLLMTrainer} evaluates $(h_0^{(\ell+1)}, \delta h^{(\ell+1)})$ across $2P$ antithetic probes, materializes the block boundary via \texttt{mx.eval}, and frees $(h_0^{(\ell)}, \delta h^{(\ell)})$ immediately.
+
+\textbf{Honest Speed vs.\ Memory Regime:} Forward-only subspace estimation projects $\nabla_\theta \mathcal{L} \in \R^d$ onto a $P$-dimensional orthonormal frame per step, so per-step gradient variance scales as $\mathcal{O}(d / P)$ and total training wall-clock time is slower than QLoRA backpropagation \emph{whenever QLoRA fits in physical RAM} (e.g., on 0.8B--3B models or shallow $L < 11$ networks). Its practical role is \textbf{capability unlocking}: adapting 14B--24B 4-bit models on 16\,GB Macs or 32B 4-bit models on 24\,GB Macs where QLoRA's $\mathcal{O}(L \cdot B T D)$ activation tape exceeds physical Unified Memory.
+
+\section{Never-Merged Quadratic LoRA Displacement (\texttt{lora\_quadratic\_delta})}
+Base weights $\widehat{W}_0$ stay frozen in 4-bit while master LoRA factors $(A, B) \in \R^{r \times K} \times \R^{N \times r}$ accumulate in \texttt{FP32}. Bilinear perturbations $(\delta A, \delta B)$ avoid $\mathcal{O}(1) - \mathcal{O}(1)$ subtraction:
+\begin{equation}
+  (x_0 + \delta x)(A + \delta A)^\top (B + \delta B)^\top - x_0 A^\top B^\top
+  \;=\; (\delta x A^\top)B^\top + (x_1 A^\top)\delta B^\top + (x_1 \delta A^\top)(B + \delta B)^\top, \quad x_1 = x_0 + \delta x.
+\end{equation}
+
+\section{Exact Cancellation-Free Cross-Entropy Loss Delta}
+\begin{theorem}[Subtraction-Free Cross-Entropy Displacement (\texttt{delta\_cross\_entropy\_exact})]
+Let $z_0 \in \R^V$ be clean logits, $p_0 = \operatorname{softmax}(z_0)$, $y \in \{1,\dots,V\}$ the target token, $\delta z \in \R^V$ any logit perturbation, and $\mu = \sum_{v=1}^V p_{0,v} \delta z_v$. Then $\Delta \mathcal{L}(z_0, \delta z; y) \defn \mathcal{L}_{\mathrm{CE}}(z_0 + \delta z, y) - \mathcal{L}_{\mathrm{CE}}(z_0, y)$ satisfies
+\begin{equation}
+  \Delta \mathcal{L}(z_0, \delta z; y) \;=\; (\mu - \delta z_y) + \operatorname{log1p}\Bigl(\sum_{v=1}^V p_{0,v}\,\operatorname{expm1}(\delta z_v - \mu)\Bigr),
+\end{equation}
+where $\sum_{v=1}^V p_{0,v}\,\operatorname{expm1}(\delta z_v - \mu) = \frac{1}{2}\operatorname{Var}_{p_0}(\delta z) + \mathcal{O}(\norm{\delta z}_\infty^3) = \mathcal{O}(\sigma^2)$, preserving both 1st-order directional derivatives and 2nd-order Hessian curvature without subtracting $\mathcal{L}_1 - \mathcal{L}_0$.
+\end{theorem}
+\begin{proof}
+$\Delta \mathcal{L} = \log\bigl(\sum_v p_{0,v} e^{\delta z_v}\bigr) - \delta z_y = \mu - \delta z_y + \log\bigl(\sum_v p_{0,v}(1 + \operatorname{expm1}(\delta z_v - \mu))\bigr)$. Applying $\sum_v p_{0,v} = 1$ and $\sum_v p_{0,v}(\delta z_v - \mu) = 0$ completes the proof.
+\end{proof}
+
+\section{Block-Orthogonal Probes, Free Hessian Veto and 36-Step Validation}
+Drawing QR-orthonormalized probes $z_i^{(p)} = \sqrt{d_i}\,Q_{:,p}$ ($Q^\top Q = I_P$) and evaluating antithetic pairs $\pm \sigma z^{(p)}$ yields unbiased central-difference gradients and a free Hessian-trace estimator:
+\begin{equation}
+  \hat{g} \;=\; \frac{1}{P}\sum_{p=1}^P \Bigl(\frac{\Delta\mathcal{L}_p^+ - \Delta\mathcal{L}_p^-}{2\sigma}\Bigr) z^{(p)}, \qquad
+  \widehat{\mathcal{H}}_{\mathrm{tr}} \;=\; \frac{1}{P}\sum_{p=1}^P \Bigl(\frac{\Delta\mathcal{L}_p^+ + \Delta\mathcal{L}_p^-}{\sigma^2}\Bigr).
+\end{equation}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+\textbf{Step} & \textbf{Train Loss (nats)} & \textbf{Held-Out Val Loss (nats)} & \textbf{Active RAM} & \textbf{Step Delta RAM} & \textbf{Step Time} \\
+\midrule
+0 (init) & 4.7355 & 4.6756 & 716 MB & --- & --- \\
+6 & 4.6470 & 4.5832 & 730 MB & +610 MB & 1.36 s \\
+12 & 4.5446 & 4.4632 & 747 MB & +610 MB & 1.44 s \\
+24 & 4.3517 & 4.2759 & 764 MB & +610 MB & 1.48 s \\
+36 & \textbf{4.1686} & \textbf{4.1024} & \textbf{764 MB} & \textbf{+610 MB} & 1.46 s \\
+\bottomrule
+\end{tabular}
+\caption{End-to-end \texttt{sdq-mlx finetune} run across 48 wrapped projections on \texttt{Qwen3.5-0.8B-4bit} ($P=8$ antithetic probes, rank $4$, $52.4\,\text{s}$ total wall-clock on 16\,GB Apple M5).}
+\end{table}
+
+\end{document}

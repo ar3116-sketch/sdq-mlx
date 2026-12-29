@@ -869,10 +869,17 @@ def group64_zero_skip_q4_gemv_metal(
     x: mx.array,
     qlinear: nn.QuantizedLinear,
     zero_threshold: float = 1e-3,
+    auto_bypass_dense: bool = False,
+    min_skip_fraction: float = 0.45,
 ) -> Tuple[mx.array, mx.array]:
     """
     Zero-Group-Skipping 4-Bit Affine GEMV directly on an unmodified `mlx-lm` `nn.QuantizedLinear`
-    (`group_size=64, bits=4`), skipping Unified Memory weight fetches for near-zero SwiGLU groups!
+    (`group_size=64, bits=4`), skipping Unified Memory weight fetches for near-zero groups.
+
+    When `auto_bypass_dense=True`, checks active group density first and automatically falls back
+    to stock coalesced `qlinear(x)` whenever group sparsity `< min_skip_fraction` (default 45%,
+    the empirical Apple M5 break-even), guaranteeing zero slowdown and zero accuracy loss on
+    dense `SwiGLU` layers while accelerating sparse `ReLU^2` / gated-sparse layers.
 
     Returns `(out, num_active_groups_array)` where `skip_ratio = 1.0 - num_active / (K // 64)`.
     """
@@ -900,6 +907,13 @@ def group64_zero_skip_q4_gemv_metal(
         output_shapes=[(G,), (G,), (1,)],
         output_dtypes=[mx.uint32, mx.float32, mx.uint32],
     )
+
+    if auto_bypass_dense:
+        mx.eval(num_act)
+        n_active_int = int(num_act[0].item())
+        skip_frac = 1.0 - (n_active_int / float(G))
+        if skip_frac < min_skip_fraction:
+            return qlinear(x), num_act
 
     num_tgs = (N + 15) // 16
     out = _GROUP64_ZERO_SKIP_Q4_GEMV_KERNEL(

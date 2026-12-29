@@ -89,6 +89,8 @@ class DeltaPrefillStats:
     suffix_recomputed_active: int
     skip_fraction: float
     elapsed_ms: float
+    consecutive_delta_edits: int = 0
+    auto_refreshed_drift: bool = False
 
 
 class DeltaPrefillSession:
@@ -112,13 +114,20 @@ class DeltaPrefillSession:
         model: nn.Module,
         boundary_window: int = 128,
         tail_refresh: int = 16,
+        max_consecutive_edits: int = 4,
+        max_cumulative_edit_ratio: float = 0.22,
     ):
         self.model = model
         self.boundary_window = boundary_window
         self.tail_refresh = tail_refresh
+        self.max_consecutive_edits = max_consecutive_edits
+        self.max_cumulative_edit_ratio = max_cumulative_edit_ratio
         self.tokens: List[int] = []
         self.cache: Optional[List[KVCache]] = None
         self.last_logits: Optional[mx.array] = None
+        self.consecutive_delta_edits: int = 0
+        self.cumulative_edited_tokens: int = 0
+        self.earliest_dirty_prefix: Optional[int] = None
 
     def _get_rope_params(self, layer) -> Tuple[int, bool, float, float]:
         rope = layer.self_attn.rope
@@ -141,7 +150,7 @@ class DeltaPrefillSession:
     def prefill_full(self, tokens: Sequence[int], step_size: int = 1024) -> Tuple[mx.array, DeltaPrefillStats]:
         """Initial full prefill (chunks long prompts to avoid multi-GB full-sequence vocab logits spikes)."""
         t0 = time.perf_counter()
-        self.tokens = list(tokens)
+        self.tokens = [int(x) for x in tokens]
         self.cache = make_prompt_cache(self.model)
         n_tok = len(self.tokens)
         last: Optional[mx.array] = None
@@ -153,6 +162,9 @@ class DeltaPrefillSession:
         assert last is not None
         dt = (time.perf_counter() - t0) * 1000.0
         self.last_logits = last
+        self.consecutive_delta_edits = 0
+        self.cumulative_edited_tokens = 0
+        self.earliest_dirty_prefix = None
         return last, DeltaPrefillStats(
             total_tokens=n_tok,
             prefix_reused=0,
@@ -168,7 +180,7 @@ class DeltaPrefillSession:
         Incrementally updates the live KV cache for `new_tokens` after a mid-prompt edit!
         Returns `(last_token_logits, DeltaPrefillStats)`.
         """
-        new_list = list(new_tokens)
+        new_list = [int(x) for x in new_tokens]
         if self.cache is None or len(self.tokens) == 0:
             return self.prefill_full(new_list)
 
@@ -222,35 +234,61 @@ class DeltaPrefillSession:
 
         # If no reusable suffix or suffix is smaller than refresh windows, just use standard prefix trim!
         min_worthwhile_suffix = self.boundary_window + self.tail_refresh + 32
-        if not is_pure_rope_kv or s <= min_worthwhile_suffix:
-            trim_amount = n_old - p
+        e_new_end = diff.new_edit_end
+        prospective_edit_span = max(1, abs(e_new_end - p), abs(diff.old_edit_end - p))
+        prospective_consec = self.consecutive_delta_edits + 1
+        prospective_cum_edits = self.cumulative_edited_tokens + prospective_edit_span
+        drift_budget_exceeded = (
+            self.max_consecutive_edits > 0
+            and (
+                prospective_consec > self.max_consecutive_edits
+                or prospective_cum_edits > self.max_cumulative_edit_ratio * max(s, 1)
+            )
+        )
+
+        if not is_pure_rope_kv or s <= min_worthwhile_suffix or drift_budget_exceeded:
+            p_clean = p
+            if drift_budget_exceeded and self.earliest_dirty_prefix is not None:
+                p_clean = min(p, self.earliest_dirty_prefix)
+            trim_amount = n_old - p_clean
             if trim_amount > 0:
                 for c in self.cache:
                     c.trim(trim_amount)
-            tail_ids = new_list[p:]
+            tail_ids = new_list[p_clean:]
+            self.consecutive_delta_edits = 0
+            self.cumulative_edited_tokens = 0
+            self.earliest_dirty_prefix = None
             if len(tail_ids) == 0:
                 return self.last_logits, DeltaPrefillStats(
                     total_tokens=n_new,
-                    prefix_reused=p,
+                    prefix_reused=p_clean,
                     edited_tokens=0,
                     suffix_shifted_zero_gemm=0,
                     suffix_recomputed_active=0,
                     skip_fraction=1.0,
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    consecutive_delta_edits=0,
+                    auto_refreshed_drift=drift_budget_exceeded,
                 )
-            logits = self.model(mx.array([tail_ids], dtype=mx.int32), cache=self.cache)
-            last = logits[:, -1:, :]
-            self._eval_cache(self.cache, last)
+            last_t: Optional[mx.array] = None
+            for start_t in range(0, len(tail_ids), 1024):
+                chunk_t = mx.array([tail_ids[start_t : start_t + 1024]], dtype=mx.int32)
+                lg_t = self.model(chunk_t, cache=self.cache)
+                last_t = lg_t[:, -1:, :]
+                self._eval_cache(self.cache, last_t)
+            assert last_t is not None
             self.tokens = new_list
-            self.last_logits = last
-            return last, DeltaPrefillStats(
+            self.last_logits = last_t
+            return last_t, DeltaPrefillStats(
                 total_tokens=n_new,
-                prefix_reused=p,
+                prefix_reused=p_clean,
                 edited_tokens=len(tail_ids),
                 suffix_shifted_zero_gemm=0,
                 suffix_recomputed_active=0,
-                skip_fraction=p / max(n_new, 1),
+                skip_fraction=p_clean / max(n_new, 1),
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                consecutive_delta_edits=0,
+                auto_refreshed_drift=drift_budget_exceeded,
             )
 
         # Partition new prompt `[0 .. n_new)` into 4 contiguous spans:
@@ -258,7 +296,9 @@ class DeltaPrefillSession:
         # 2) `[p .. active_front_end)`: Edited span + local boundary_window (exact GEMM refresh)
         # 3) `[active_front_end .. tail_start)`: Frozen interior suffix (Delta-RoPE key shift, 0 GEMMs!)
         # 4) `[tail_start .. n_new)`: Final tail tokens (exact causal GEMM refresh against updated KV -> exact final logits!)
-        e_new_end = diff.new_edit_end
+        self.earliest_dirty_prefix = p if self.earliest_dirty_prefix is None else min(self.earliest_dirty_prefix, p)
+        self.consecutive_delta_edits = prospective_consec
+        self.cumulative_edited_tokens = prospective_cum_edits
         active_front_end = min(e_new_end + self.boundary_window, n_new - self.tail_refresh)
         tail_start = n_new - self.tail_refresh
         frozen_len = tail_start - active_front_end  # > 0 guaranteed by min_worthwhile_suffix
@@ -322,6 +362,8 @@ class DeltaPrefillSession:
             suffix_recomputed_active=recomputed_suffix,
             skip_fraction=frozen_len / max(invalidated_by_standard_prefix_cache, 1),
             elapsed_ms=dt,
+            consecutive_delta_edits=self.consecutive_delta_edits,
+            auto_refreshed_drift=False,
         )
 
 
@@ -459,6 +501,26 @@ class MultiLoRAController:
         for _, m in self.modules:
             total += m.A_bank[slot].nbytes + m.B_bank[slot].nbytes
         return total
+
+    def load_cartridge(self, path: str, slot: int = 0, activate: bool = True) -> int:
+        """Loads a `.safetensors` LoRA Memory Cartridge into `slot` in O(1) without copying W0."""
+        tensors = mx.load(str(path))
+        loaded_modules = 0
+        eval_arrs = []
+        for name, mod in self.modules:
+            ka = f"{name}.lora_a"
+            kb = f"{name}.lora_b"
+            if ka in tensors and kb in tensors:
+                mod.A_bank[slot] = tensors[ka].astype(mx.float16)
+                mod.B_bank[slot] = tensors[kb].astype(mx.float16)
+                mod.mark_slot_active(slot, True)
+                eval_arrs.extend((mod.A_bank, mod.B_bank))
+                loaded_modules += 1
+        if eval_arrs:
+            mx.eval(*eval_arrs)
+        if activate and loaded_modules > 0:
+            self.set_active_slot(slot)
+        return loaded_modules
 
 
 def attach_multi_lora_bank(
@@ -712,10 +774,17 @@ class PromptLookupSpeculativeDecoder:
     supporting both pure `KVCache` Transformers and 2026 hybrid `GatedDeltaNet` (`ArraysCache`) models!
     """
 
-    def __init__(self, model: nn.Module, draft_k: int = 12, ngram_sizes: Tuple[int, ...] = (4, 3, 2)):
+    def __init__(
+        self,
+        model: nn.Module,
+        draft_k: int = 12,
+        ngram_sizes: Tuple[int, ...] = (4, 3, 2),
+        adaptive_backoff: bool = True,
+    ):
         self.model = model
         self.draft_k = draft_k
         self.ngram_sizes = ngram_sizes
+        self.adaptive_backoff = adaptive_backoff
 
     def generate_exact_greedy(
         self,
@@ -770,15 +839,27 @@ class PromptLookupSpeculativeDecoder:
         forward_passes = 0
         total_proposed = 0
         total_accepted = 0
+        consecutive_zero_accepts = 0
+        backoff_cooldown = 0
 
         t_dec0 = time.perf_counter()
         while len(generated) < max_new_tokens:
             rem = max_new_tokens - len(generated)
-            k_cap = min(self.draft_k, rem)
+            if self.adaptive_backoff and backoff_cooldown > 0:
+                backoff_cooldown -= 1
+                # During creative/novel-prose cooldown, only speculate on high-precision >=4-gram matches!
+                active_ngrams = tuple(n for n in self.ngram_sizes if n >= 4)
+                k_cap = min(4, self.draft_k, rem)
+            elif self.adaptive_backoff and consecutive_zero_accepts >= 1:
+                active_ngrams = tuple(n for n in self.ngram_sizes if n >= 3) or self.ngram_sizes[:1]
+                k_cap = min(6, self.draft_k, rem)
+            else:
+                active_ngrams = self.ngram_sizes
+                k_cap = min(self.draft_k, rem)
 
             # Query longest matching n-gram suffix first:
             match_idx: Optional[int] = None
-            for n in self.ngram_sizes:
+            for n in active_ngrams:
                 if len(history) >= n:
                     key = tuple(history[-n:])
                     cand_idx = ngram_tables[n].get(key)
@@ -839,6 +920,13 @@ class PromptLookupSpeculativeDecoder:
             while n_acc < len(draft) and preds[n_acc] == draft[n_acc]:
                 n_acc += 1
             total_accepted += n_acc
+            if n_acc == 0:
+                consecutive_zero_accepts += 1
+                if self.adaptive_backoff and consecutive_zero_accepts >= 2:
+                    backoff_cooldown = 8
+            else:
+                consecutive_zero_accepts = 0
+                backoff_cooldown = 0
 
             rejected_count = len(draft) - n_acc
             if rejected_count > 0:
@@ -924,15 +1012,56 @@ class SparseGroup64Linear(nn.Module):
     `nn.QuantizedLinear`. Skips Unified Memory weight fetches for near-zero post-SwiGLU tiles!
     """
 
-    def __init__(self, base_qlinear: nn.QuantizedLinear, zero_threshold: float = 1e-3):
+    def __init__(
+        self,
+        base_qlinear: nn.QuantizedLinear,
+        zero_threshold: float = 1e-3,
+        auto_bypass_dense: bool = True,
+        min_skip_fraction: float = 0.45,
+        calibration_steps: int = 2,
+    ):
         super().__init__()
         self.base = base_qlinear
         self.zero_threshold = zero_threshold
+        self.auto_bypass_dense = auto_bypass_dense
+        self.min_skip_fraction = min_skip_fraction
+        self.calibration_steps = calibration_steps
+        self._calib_seen: int = 0
+        self._calib_skip_sum: float = 0.0
+        self._dense_bypass_locked: bool = False
+        self._sparse_fastpath_locked: bool = False
         self.last_num_active: Optional[mx.array] = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        out, num_act = group64_zero_skip_q4_gemv_metal(x, self.base, zero_threshold=self.zero_threshold)
+        if self._dense_bypass_locked:
+            return self.base(x)
+        if self._sparse_fastpath_locked or not self.auto_bypass_dense:
+            out, num_act = group64_zero_skip_q4_gemv_metal(
+                x, self.base, zero_threshold=self.zero_threshold, auto_bypass_dense=False
+            )
+            self.last_num_active = num_act
+            return out
+
+        # One-time 2-step sparsity calibration (locks zero-overhead dense bypass on SwiGLU layers,
+        # or zero-sync Metal skip path on sparse ReLU^2 / gated-sparse layers):
+        out, num_act = group64_zero_skip_q4_gemv_metal(
+            x,
+            self.base,
+            zero_threshold=self.zero_threshold,
+            auto_bypass_dense=True,
+            min_skip_fraction=self.min_skip_fraction,
+        )
         self.last_num_active = num_act
+        G = max(1, x.shape[-1] // 64)
+        skip_frac = 1.0 - (int(num_act[0].item()) / float(G))
+        self._calib_skip_sum += skip_frac
+        self._calib_seen += 1
+        if self._calib_seen >= self.calibration_steps:
+            mean_skip = self._calib_skip_sum / float(self._calib_seen)
+            if mean_skip < self.min_skip_fraction:
+                self._dense_bypass_locked = True
+            else:
+                self._sparse_fastpath_locked = True
         return out
 
 

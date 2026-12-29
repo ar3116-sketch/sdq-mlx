@@ -543,3 +543,140 @@ def test_offline_feedback_report_zero_network_ast_and_pii_redaction():
     assert "alice" not in rep["markdown"] and "169.254.10.5" not in rep["markdown"]
     assert "alice" not in rep["plain_report"]
     assert "Split-Engram Self-Test" in rep["markdown"]
+
+
+def test_multi_edit_drift_refresh_and_calibrated_sparsity_guard():
+    from mlx_lm.models.qwen2 import Model as Qwen2Model, ModelArgs
+    from sdq_mlx import DeltaPrefillSession, SparseGroup64Linear
+
+    # 1. Verify DeltaPrefillSession triggers clean prefix-preserving refresh after `max_consecutive_edits`:
+    mx.random.seed(11)
+    args = ModelArgs(
+        model_type="qwen2",
+        hidden_size=256,
+        num_hidden_layers=4,
+        intermediate_size=512,
+        num_attention_heads=4,
+        rms_norm_eps=1e-6,
+        vocab_size=2048,
+        num_key_value_heads=2,
+        rope_theta=10000.0,
+        tie_word_embeddings=True,
+    )
+    mdl = Qwen2Model(args)
+    nn.quantize(mdl, group_size=64, bits=4)
+    mx.eval(mdl.parameters())
+
+    np.random.seed(19)
+    toks = [int(x) for x in np.random.randint(5, 1000, size=420)]
+    sess = DeltaPrefillSession(mdl, boundary_window=48, tail_refresh=8, max_consecutive_edits=2)
+    _, _ = sess.prefill_full(toks)
+
+    t1 = toks[:80] + [111, 222, 333] + toks[82:]
+    _, s1 = sess.update_on_edit(t1)
+    assert s1.auto_refreshed_drift is False and s1.consecutive_delta_edits == 1
+
+    t2 = t1[:95] + [444, 555] + t1[98:]
+    _, s2 = sess.update_on_edit(t2)
+    assert s2.auto_refreshed_drift is False and s2.consecutive_delta_edits == 2
+
+    # 3rd edit exceeds max_consecutive_edits=2 -> auto_refreshed_drift must fire and reset drift to exact 1.0 cosine!
+    t3 = t2[:110] + [777, 888, 999] + t2[112:]
+    lg_refreshed, s3 = sess.update_on_edit(t3)
+    assert s3.auto_refreshed_drift is True and s3.consecutive_delta_edits == 0
+    assert s3.prefix_reused == 80  # preserved clean prefix before earliest edit!
+
+    fresh = DeltaPrefillSession(mdl)
+    lg_exact, _ = fresh.prefill_full(t3)
+    assert _cos64(np.array(lg_refreshed[0, -1].astype(mx.float32)), np.array(lg_exact[0, -1].astype(mx.float32))) > 0.99999
+
+    # 2. Verify SparseGroup64Linear 2-step calibration locks dense bypass on SwiGLU & fastpath on sparse vectors:
+    ql = nn.QuantizedLinear(1024, 512, bias=False, group_size=64, bits=4)
+    mx.eval(ql.parameters())
+    g_dense = SparseGroup64Linear(ql, calibration_steps=2)
+    x_d = (mx.random.normal((1024,), dtype=mx.float32) * nn.silu(mx.random.normal((1024,), dtype=mx.float32))).astype(mx.float16)
+    for _ in range(3):
+        mx.eval(g_dense(x_d))
+    assert g_dense._dense_bypass_locked is True and g_dense._sparse_fastpath_locked is False
+
+    g_sparse = SparseGroup64Linear(ql, calibration_steps=2)
+    mask = np.zeros((16, 1), dtype=np.float32)
+    mask[:3, 0] = 1.0
+    x_s = (mx.random.normal((16, 64), dtype=mx.float32) * mx.array(mask)).reshape(1024).astype(mx.float16)
+    for _ in range(3):
+        mx.eval(g_sparse(x_s))
+    assert g_sparse._sparse_fastpath_locked is True and g_sparse._dense_bypass_locked is False
+
+
+def test_openai_compatible_server_and_finetune_loader(tmp_path):
+    import json
+    import socket
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from sdq_mlx.cli import _load_finetune_token_sequences
+    from sdq_mlx.server import SDQOpenAIEngine, make_openai_handler
+
+    engine = SDQOpenAIEngine("mlx-community/Qwen3.5-0.8B-4bit")
+
+    # Verify JSONL fine-tune sequence loader:
+    jf = tmp_path / "sample.jsonl"
+    jf.write_text(
+        json.dumps({"messages": [{"role": "user", "content": "Explain Metal SIMD groups in detail."}, {"role": "assistant", "content": "Apple GPUs execute 32-thread SIMD groups with hardware shuffle reductions."}]}) + "\n",
+        encoding="utf-8",
+    )
+    wins = _load_finetune_token_sequences(jf, engine.tokenizer, seq_len=24)
+    assert len(wins) >= 1 and len(wins[0]) >= 16
+
+    # Verify live OpenAI `/v1/models` and `/v1/chat/completions` (Turn 1 JSON + Turn 2 cached SSE):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_openai_handler(engine))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        m_res = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=10).read().decode())
+        assert m_res["object"] == "list" and m_res["data"][0]["id"] == "mlx-community/Qwen3.5-0.8B-4bit"
+
+        r1 = json.loads(
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "mlx-community/Qwen3.5-0.8B-4bit",
+                        "user": "pytest-session",
+                        "max_tokens": 12,
+                        "messages": [{"role": "user", "content": "What is 2 + 3? Reply with just the number."}],
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                ),
+                timeout=20,
+            ).read().decode()
+        )
+        assert "choices" in r1 and r1["usage"]["prompt_tokens"] > 5
+
+        sse_raw = urllib.request.urlopen(
+            urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "mlx-community/Qwen3.5-0.8B-4bit",
+                    "user": "pytest-session",
+                    "stream": True,
+                    "max_tokens": 12,
+                    "messages": [
+                        {"role": "user", "content": "What is 2 + 3? Reply with just the number."},
+                        {"role": "assistant", "content": r1["choices"][0]["message"]["content"]},
+                        {"role": "user", "content": "Multiply that by 2."},
+                    ],
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            ),
+            timeout=20,
+        ).read().decode()
+        assert "data: [DONE]" in sse_raw
+        chunks = [json.loads(l[6:]) for l in sse_raw.splitlines() if l.startswith("data: ") and l != "data: [DONE]"]
+        assert chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

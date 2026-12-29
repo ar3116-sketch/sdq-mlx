@@ -1,0 +1,158 @@
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\setmonofont{Menlo}[Scale=0.83]
+\usepackage{amsmath,booktabs,geometry,graphicx,hyperref}
+\geometry{letterpaper, margin=0.85in}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newenvironment{proof}{\noindent\textit{Proof.}\ }{\hfill\rule{1.25ex}{1.25ex}\par\smallskip}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Z}{\mathbf{Z}}
+\newcommand{\E}{\mathbf{E}}
+\newcommand{\defn}{\equiv}
+\newcommand{\norm}[1]{\|#1\|}
+\newcommand{\abs}[1]{|#1|}
+\newcommand{\ip}[2]{\langle #1, #2 \rangle}
+\hypersetup{
+  hidelinks,
+  pdfauthor={ar3116-sketch}
+}
+
+\hypersetup{pdftitle={Split-Displacement Quantization and Cancellation-Free Metal Delta Kernels}}
+\title{\textbf{Technical Note 1: Split-Displacement Quantization (SDQ) and\\Cancellation-Free Metal Delta Kernels on 4-Bit Weights}}
+\author{\texttt{sdq-mlx} Mathematical Specification (\texttt{sdq\_mlx/kernels.py})\\\texttt{https://github.com/ar3116-sketch/sdq-mlx}}
+\date{December 2026}
+
+\DeclareFontShape{OMX}{cmex}{m}{n}{<-> cmex10}{}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Forward-only perturbation methods (such as MeZO and Q Labs' \emph{Dust}) estimate directional derivatives without storing $\mathcal{O}(L)$ backpropagation activation tapes by evaluating finite differences $f_{\theta}(x_0 + \delta x) - f_{\theta}(x_0)$ at small perturbation scale $\sigma = \norm{\delta x}$. On consumer edge hardware running 16-bit (\texttt{FP16}/\texttt{BF16}) activations and 4-bit quantized weights, naive two-pass subtraction suffers catastrophic mantissa cancellation as $\sigma \to 0$. We derive \textbf{Split-Displacement Quantization (SDQ)}, which propagates a dynamically rescaled pair $(x_0, \delta x)$ through unmodified 4-bit \texttt{mlx-lm} weights and algebraic cancellation-free Metal kernels (\texttt{RMSNorm}, \texttt{SwiGLU}, and expectation-shifted \texttt{Softmax}), maintaining $1.0000$ directional cosine down to $\sigma = 10^{-7}$. Finally, we extend the same residual-splitting principle to outlier-heavy inference activations via a multi-slice \texttt{INT8} decomposition that rides Apple M5's $M \in [1, 32]$ weight-bandwidth latency plateau.
+\end{abstract}
+
+\section{Catastrophic Cancellation in Two-Pass Low-Bit Forward-Only}
+Let $f : \R^K \to \R^N$ be a layer evaluated in floating-point format $\operatorname{fl}(\cdot)$ with unit roundoff $\varepsilon_{\text{mach}}$ ($\varepsilon_{\text{FP16}} = 2^{-11} \approx 4.88 \times 10^{-4}$, $\varepsilon_{\text{BF16}} = 2^{-8} \approx 3.91 \times 10^{-3}$). In naive two-pass forward-only evaluation, one computes $\hat{y}_0 = \operatorname{fl}(f(x_0))$ and $\hat{y}_1 = \operatorname{fl}(f(x_0 + \delta x))$ with $\norm{\delta x}_2 \approx \sigma$, then forms $\widehat{\Delta y} = \hat{y}_1 - \hat{y}_0$.
+
+\begin{proposition}[Two-Pass Cancellation Error Bound]
+Suppose $f$ is locally Lipschitz with Jacobian $J(x_0)$ and clean magnitude $\norm{f(x_0)}_\infty > 0$. Even when $x_0 + \delta x$ does not underflow, subtracting two rounded evaluations incurs relative error
+\begin{equation}
+  \frac{\norm{\widehat{\Delta y} - J(x_0)\delta x}_\infty}{\norm{J(x_0)\delta x}_\infty}
+  \;\ge\; c \cdot \frac{\varepsilon_{\mathrm{mach}} \norm{f(x_0)}_\infty}{\sigma \norm{J(x_0)}_{\mathrm{op}}} - \mathcal{O}(\sigma).
+\end{equation}
+Moreover, whenever $|\delta x_i| < \frac{1}{2}\varepsilon_{\mathrm{mach}}|x_{0,i}|$, the input addition $\operatorname{fl}(x_{0,i} + \delta x_i) = x_{0,i}$ rounds identically to zero displacement before the layer executes.
+\end{proposition}
+
+\begin{proof}
+Write $\hat{y}_0 = f(x_0) + e_0$ and $\hat{y}_1 = f(x_0) + J(x_0)\delta x + \mathcal{O}(\sigma^2) + e_1$, where $|e_0|, |e_1| \sim \varepsilon_{\text{mach}}|f(x_0)|$ are quantization/rounding residuals. Subtracting cancels $f(x_0)$ in the numerator while leaving $e_1 - e_0$ unattenuated by $\sigma$; dividing by $\norm{J(x_0)\delta x} \sim \sigma\norm{J(x_0)}_{\text{op}}$ yields the $\mathcal{O}(\varepsilon_{\text{mach}}/\sigma)$ blow-up. Input swamping follows directly from IEEE-754 spacing $\operatorname{ulp}(x_{0,i}) = 2\varepsilon_{\text{mach}} \cdot 2^{\lfloor \log_2 |x_{0,i}|\rfloor}$.
+\end{proof}
+
+On a 4-bit \texttt{mlx-lm} projection ($4096 \times 4096$) measured on a 16\,GB Apple M5 MacBook, naive two-pass directional cosine drops to $0.3076$ (\texttt{FP16}) and $0.1021$ (\texttt{BF16}) at $\sigma = 10^{-4}$, and collapses to $0.0151$ (\texttt{FP16}) and $0.00008$ (\texttt{BF16}) at $\sigma = 10^{-7}$.
+
+\section{Zero-Copy Split-Rescaled 4-Bit Linear Operator (\texttt{split\_rescaled\_qmm})}
+In \texttt{mlx-lm}, an unmodified Group-64 affine 4-bit weight matrix $\widehat{W}_0 \in \R^{N \times K}$ stores packed 4-bit unsigned nibbles $q_{i,j} \in \{0,\dots,15\}$, group scales $s_{i,g} \in \texttt{FP16}$, and group biases $b_{i,g} \in \texttt{FP16}$ for $g = \lfloor j / 64 \rfloor$, representing the exact effective matrix
+\begin{equation}
+  (\widehat{W}_0)_{i,j} \;=\; s_{i,\lfloor j/64 \rfloor} \, q_{i,j} + b_{i,\lfloor j/64 \rfloor}.
+\end{equation}
+
+\begin{theorem}[Bias-Cancelling Dynamic-Exponent Split QMM]
+For any clean activation row $x_0 \in \R^K$ and displacement row $\delta x \in \R^K$ with row scale $\alpha = \max(\norm{\delta x}_\infty, 10^{-30})$, the exact linear displacement through $\widehat{W}_0$ satisfies
+\begin{equation}
+  \delta y \;\defn\; \widehat{W}_0(x_0 + \delta x) - \widehat{W}_0 x_0 \;=\; \alpha \cdot \widehat{W}_0(\frac{\delta x}{\alpha}).
+\end{equation}
+Evaluating $\tilde{\delta x} = \operatorname{fl}_{\mathrm{FP16}}(\delta x / \alpha) \in [-1, 1]^K$ via hardware \texttt{mx.quantized\_matmul} and rescaling in \texttt{FP32} yields $\sigma$-invariant relative error bounded by $\mathcal{O}(\varepsilon_{\mathrm{FP16}})$ for all $\sigma > 0$, with zero weight dequantization copy.
+\end{theorem}
+
+\begin{proof}
+Because $\widehat{W}_0$ is a linear operator on $\R^K$ (the affine quantization offset $b_{i,g}$ is a weight offset multiplying $x_j$, not an additive output bias), $\widehat{W}_0(x_0 + \delta x) - \widehat{W}_0 x_0 = \widehat{W}_0 \delta x = \alpha \widehat{W}_0(\delta x / \alpha)$. Normalization maps the largest coordinate of $\delta x / \alpha$ to $\pm 1$, placing $\tilde{\delta x}$ in the full normal mantissa range of \texttt{FP16} (or 4-bit \texttt{MXFP4} in \texttt{split\_nax\_qqmm}) independent of $\sigma$ and completely decoupled from $\norm{x_0}$.
+\end{proof}
+
+\section{Exact Cancellation-Free Nonlinearity Metal Kernels}
+Linear splitting fails if intermediate nonlinearities reconstruct $x_1 = x_0 + \delta x$ and subtract $g(x_1) - g(x_0)$. In \texttt{sdq\_mlx/kernels.py}, every Transformer nonlinearity propagates $\delta y = g(x_0 + \delta x) - g(x_0)$ via an algebraically rationalized or shifted-\texttt{expm1} identity compiled into a fused Apple Metal kernel.
+
+\subsection{Rationalized RMSNorm Displacement (\texttt{rmsnorm\_delta\_metal})}
+For $x_0, \delta x \in \R^D$, weight $\gamma \in \R^D$, and $\varepsilon > 0$, let $v_0 = \frac{1}{D}\sum_{i=1}^D x_{0,i}^2$ and $r_0 = (v_0 + \varepsilon)^{-1/2}$.
+
+\begin{proposition}[Exact RMSNorm Delta Identity]
+Define $\Delta v = \frac{1}{D}\sum_{i=1}^D \delta x_i(2x_{0,i} + \delta x_i)$ and $r_1 = (\max(v_0 + \Delta v, 0) + \varepsilon)^{-1/2}$. Then $r_1 - r_0$ and $\delta y = \operatorname{RMSNorm}(x_0 + \delta x) - \operatorname{RMSNorm}(x_0)$ are given without subtraction of nearly equal quantities by
+\begin{equation}
+  \Delta r \;=\; -\frac{\Delta v \, (r_0 r_1)^2}{r_0 + r_1}, \qquad
+  \delta y_i \;=\; \gamma_i (r_1 \delta x_i + \Delta r \, x_{0,i}).
+\end{equation}
+\end{proposition}
+\begin{proof}
+First, $v_1 - v_0 = \frac{1}{D}\sum_i [(x_{0,i}+\delta x_i)^2 - x_{0,i}^2] = \frac{1}{D}\sum_i \delta x_i(2x_{0,i}+\delta x_i) = \Delta v$. Multiplying $r_1 - r_0$ by $\frac{r_1 + r_0}{r_1 + r_0}$ gives
+\[
+  r_1 - r_0 \;=\; \frac{r_1^2 - r_0^2}{r_1 + r_0} \;=\; \frac{(v_1+\varepsilon)^{-1} - (v_0+\varepsilon)^{-1}}{r_1 + r_0}
+  \;=\; \frac{-(v_1 - v_0)}{(v_0+\varepsilon)(v_1+\varepsilon)(r_1 + r_0)} \;=\; -\frac{\Delta v \, (r_0 r_1)^2}{r_0 + r_1}.
+\]
+Finally, $\gamma_i [r_1(x_{0,i}+\delta x_i) - r_0 x_{0,i}] = \gamma_i [r_1 \delta x_i + (r_1 - r_0)x_{0,i}]$. Every factor scales as $\mathcal{O}(\norm{\delta x})$.
+\end{proof}
+
+\subsection{Two-Branch Overflow-Free SwiGLU Displacement (\texttt{swiglu\_delta\_metal})}
+Let $\sigma(g) = (1 + e^{-g})^{-1}$ and $\operatorname{SiLU}(g) = g\sigma(g)$. Define $\operatorname{expm1}(z) = e^z - 1$, evaluated via its 4th-order Taylor polynomial $z(1 + \frac{z}{2}(1 + \frac{z}{3}(1 + \frac{z}{4})))$ whenever $|z| < 10^{-4}$ (truncation error $< |z|^5 / 120 < 10^{-22}$).
+
+\begin{proposition}[Two-Branch SwiGLU Product Delta]
+For $g_1 = g_0 + \delta g$ and $u_1 = u_0 + \delta u$, $\Delta\sigma = \sigma(g_1) - \sigma(g_0)$ satisfies the overflow-free identity
+\begin{equation}
+  \Delta \sigma \;=\;
+  \begin{cases}
+    -\sigma(g_1)(1 - \sigma(g_0))\operatorname{expm1}(-\delta g), & \delta g \ge 0, \\[4pt]
+    \phantom{-}\sigma(g_0)(1 - \sigma(g_1))\operatorname{expm1}(\delta g), & \delta g < 0,
+  \end{cases}
+\end{equation}
+where $1 - \sigma(z)$ is evaluated directly as $e^{-z}/(1+e^{-z})$ for $z \ge 0$ and $(1+e^z)^{-1}$ for $z < 0$. The exact SwiGLU displacement is then $\Delta\operatorname{SiLU} = \sigma(g_1)\delta g + g_0 \Delta\sigma$ and $\Delta(\operatorname{SiLU}(g)\odot u) = (g_0\sigma(g_0) + \Delta\operatorname{SiLU})\odot \delta u + \Delta\operatorname{SiLU}\odot u_0$.
+\end{proposition}
+\begin{proof}
+Write $\sigma(g_1) - \sigma(g_0) = \frac{e^{-g_0} - e^{-g_1}}{(1+e^{-g_1})(1+e^{-g_0})}$. Factoring out $e^{-g_0}$ for $\delta g \ge 0$ keeps the argument $-\delta g \le 0$ non-positive (preventing exponential overflow); factoring out $e^{-g_1}$ for $\delta g < 0$ keeps $\delta g < 0$ non-positive. Bilinear product expansion yields the exact SiLU and SwiGLU identities.
+\end{proof}
+
+\subsection{Expectation-Shifted Softmax Displacement (\texttt{softmax\_expm1\_delta\_metal})}
+Given clean attention probabilities $p_0 = \operatorname{softmax}(s_0)$ and score displacement $\delta s \in \R^C$, let $\bar{\delta s} = \sum_{k=1}^C p_{0,k} \delta s_k$ and define centered shifts $\tilde{\delta s}_j = \delta s_j - \bar{\delta s}$.
+
+\begin{proposition}[Second-Order Denominator Centering in Softmax]
+Let $Z = \sum_{k=1}^C p_{0,k} \operatorname{expm1}(\tilde{\delta s}_k)$. Then $Z = \mathcal{O}(\norm{\delta s}_\infty^2)$ (its first-order term vanishes identically), and
+\begin{equation}
+  \delta p_j \;\defn\; \operatorname{softmax}(s_0 + \delta s)_j - p_{0,j} \;=\; \frac{p_{0,j}(\operatorname{expm1}(\tilde{\delta s}_j) - Z)}{1 + Z}.
+\end{equation}
+\end{proposition}
+\begin{proof}
+By shift invariance of softmax, $p_{1,j} = \frac{p_{0,j}(1 + \operatorname{expm1}(\tilde{\delta s}_j))}{\sum_k p_{0,k}(1 + \operatorname{expm1}(\tilde{\delta s}_k))} = \frac{p_{0,j}(1 + \operatorname{expm1}(\tilde{\delta s}_j))}{1 + Z}$. Subtracting $p_{0,j} = \frac{p_{0,j}(1 + Z)}{1 + Z}$ cancels the leading $1$ algebraically. Since $\sum_k p_{0,k}\tilde{\delta s}_k = 0$, $Z = \frac{1}{2}\operatorname{Var}_{p_0}(\delta s) + \mathcal{O}(\norm{\delta s}^3)$.
+\end{proof}
+
+\section{Multi-Slice \texttt{INT8} Activation Split \& M5 Matrix Latency Plateau}
+Given $x \in \R^K$ containing extreme outlier channels ($|x_{\max}| \approx 1800 \cdot x_{\text{rms}}$), \texttt{free\_row\_split\_int8\_matmul} recursively extracts $S$ \texttt{INT8} slices ($r^{(0)} = x$):
+\begin{equation}
+  s_m = \frac{\norm{r^{(m-1)}}_\infty}{127}, \qquad
+  q^{(m)} = \operatorname{round}(\frac{r^{(m-1)}}{s_m}) \in \{-127,\dots,127\}^K, \qquad
+  r^{(m)} = r^{(m-1)} - s_m q^{(m)}.
+\end{equation}
+Since $\norm{r^{(m)}}_\infty \le \frac{1}{2} s_m$, the scales decay geometrically as $s_{m+1} \le s_m / 254$, bounding $\norm{x - \sum_{m=1}^S s_m q^{(m)}}_\infty \le \norm{x}_\infty / (2 \cdot 254^S)$. At $S=3$ slices ($2 \cdot 254^3 = 32{,}773{,}168\times$ range refinement), measured normal-channel relative error under $1800\times$ outliers drops from $100.1\%$ (1-slice \texttt{INT8}) to $0.00331\%$ ($30{,}254\times$ cleaner), while stacking $S \in [2, 3]$ or $P \in [4, 32]$ rows rides Apple M5's single-weight-read latency plateau.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Sweep A: $\sigma$ Precision ($4096^2$ INT4)} & $10^{-1}$ & $10^{-2}$ & $10^{-3}$ & $10^{-4}$ & $10^{-5}$ & $10^{-6}$ & $10^{-7}$ \\
+\midrule
+SDQ Split INT4 Cosine & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} \\
+Naive 2-Pass \texttt{FP16} Cosine & 0.99997 & 0.9973 & 0.8229 & 0.3076 & 0.1011 & 0.0367 & 0.0151 \\
+Naive 2-Pass \texttt{BF16} Cosine & 0.99823 & 0.8672 & 0.3331 & 0.1021 & 0.0418 & 0.0067 & 0.0001 \\
+\midrule
+\textbf{Sweep B: Apple M5 INT4 Plateau} & $M=1$ & $M=2$ & $M=4$ & $M=12$ & $M=16$ & $M=32$ & $M=48$ \\
+\midrule
+Total $4096\times 4096$ Latency (ms) & 0.570 & 0.413 & \textbf{0.339} & 0.426 & \textbf{0.389} & \textbf{0.403} & 0.753 \\
+Amortized Per-Row Cost (ms/row) & 0.570 & 0.207 & 0.085 & 0.036 & 0.024 & \textbf{0.013} & 0.016 \\
+\bottomrule
+\end{tabular}
+\caption{Empirical Apple M5 (16\,GB, macOS 26.5.1, MLX 0.33.0) validation (\texttt{benchmarks/m5\_validation\_curves.json}).}
+\end{table}
+
+\end{document}

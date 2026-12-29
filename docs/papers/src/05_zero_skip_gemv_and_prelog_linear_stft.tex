@@ -1,0 +1,71 @@
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\setmonofont{Menlo}[Scale=0.83]
+\usepackage{amsmath,booktabs,geometry,graphicx,hyperref}
+\geometry{letterpaper, margin=0.85in}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newenvironment{proof}{\noindent\textit{Proof.}\ }{\hfill\rule{1.25ex}{1.25ex}\par\smallskip}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Z}{\mathbf{Z}}
+\newcommand{\E}{\mathbf{E}}
+\newcommand{\defn}{\equiv}
+\newcommand{\norm}[1]{\|#1\|}
+\newcommand{\abs}[1]{|#1|}
+\newcommand{\ip}[2]{\langle #1, #2 \rangle}
+\hypersetup{
+  hidelinks,
+  pdfauthor={ar3116-sketch}
+}
+\DeclareFontShape{OMX}{cmex}{m}{n}{<-> cmex10}{}
+\DeclareFontShape{OML}{cmm}{m}{it}{<-> cmmi10}{}
+\DeclareFontShape{OMS}{cmsy}{m}{n}{<-> cmsy10}{}
+\DeclareFontShape{OT1}{cmr}{m}{n}{<-> cmr10}{}
+
+\hypersetup{pdftitle={Group-64 Zero-Skipping 4-Bit Metal GEMV and Pre-Log Linear-STFT Cancellation}}
+\begin{document}
+\title{\textbf{Technical Note 5: Group-64 Zero-Skipping 4-Bit Metal GEMV Break-Even Law\\and Pre-Log Linear-STFT Spectral Noise Cancellation}}
+\author{\texttt{sdq-mlx} Mathematical Specification (\texttt{sdq\_mlx/kernels.py}, \texttt{sdq\_mlx/audio.py})\\\texttt{https://github.com/ar3116-sketch/sdq-mlx}}
+\date{December 2026}
+\maketitle
+
+\begin{abstract}
+We analyze two domain-specific hardware and signal-processing kernels in \texttt{sdq-mlx}: (1) a two-pass active-group-compacting 4-bit affine Metal GEMV kernel (\texttt{group64\_zero\_skip\_q4\_gemv\_metal}) with analytical sparsity break-even $p^\star \approx 45\%$ and a \textbf{2-step auto-calibrating dense bypass} (\texttt{SparseGroup64Linear}) that locks $1.003\times$ stock speed ($0.000$ accuracy loss) on dense \texttt{SwiGLU} models while accelerating sparse \texttt{ReLU}$^2$ / gated-FFN layers by $1.33\times\text{--}2.06\times$; and (2) \textbf{Pre-Log Linear-STFT Noise Cancellation} (\texttt{PreLogLinearSTFTCanceller}), proving why subtracting background noise after Mel integration and $\operatorname{log1p}$ compression crushes target speech formants.
+\end{abstract}
+
+\section{Group-64 Zero-Skipping 4-Bit Affine Metal GEMV and Dense Auto-Bypass}
+For an \texttt{mlx-lm} 4-bit \texttt{QuantizedLinear} projection ($y = \widehat{W}_0 x$, $\widehat{W}_0 \in \R^{N \times K}$, group size $64$, $G = K / 64$), partitioning over groups $g \in \{0,\dots,G-1\}$ gives
+\begin{equation}
+  y_i \;=\; \sum_{g=0}^{G-1} \Bigl( s_{i,g} \sum_{r=0}^{63} x_{64g+r}\, q_{i,64g+r} \;+\; b_{i,g} \sum_{r=0}^{63} x_{64g+r} \Bigr).
+\end{equation}
+Let $\mathcal{A}(\tau) = \{g : \max_{0 \le r < 64} |x_{64g+r}| > \tau\}$ and group sparsity $p = 1 - |\mathcal{A}(\tau)| / G$. Pass 1 (\texttt{sdq\_group64\_active\_index}) scans $x \in \R^K$ once ($2K$ bytes) in latency $T_{\text{idx}}$ to emit compacted active indices and group sums $\Sigma_g = \sum_{r=0}^{63} x_{64g+r}$; Pass 2 reduces 8 nibbles per thread across 8-lane sub-warps via \texttt{simd\_shuffle\_xor}.
+
+\begin{proposition}[Analytical Sparsity Break-Even and Calibrated Dense Bypass]
+Let $T_{\mathrm{dense}}$ be stock coalesced 4-bit GEMV latency and $\eta_{\mathrm{ind}} \ge 1$ the indirect gather factor of Pass 2. Unconditional two-pass execution takes $T_{\mathrm{skip}}(p) = T_{\mathrm{idx}} + (1 - p)\eta_{\mathrm{ind}} T_{\mathrm{dense}}$, which beats $T_{\mathrm{dense}}$ if and only if
+\begin{equation}
+  p \;>\; p^\star \;\defn\; 1 - \frac{1 - T_{\mathrm{idx}} / T_{\mathrm{dense}}}{\eta_{\mathrm{ind}}} \;\approx\; 45\% \quad (\text{on Apple M5, } K = 16{,}384, N = 4{,}096).
+\end{equation}
+Because standard \texttt{SwiGLU} LLMs rarely emit exact zero groups without destructive clipping, \texttt{SparseGroup64Linear} calibrates mean group sparsity $\bar{p}$ over the first $2$ decode steps: if $\bar{p} < 0.45$, it locks \texttt{\_dense\_bypass\_locked = True} and routes directly to stock \texttt{qlinear(x)} ($0.5103\,\text{ms}$ vs.\ $0.5116\,\text{ms}$ stock = $\mathbf{1.003\times}$, $\cos = 1.000000$); if $\bar{p} \ge 0.45$ (sparse \texttt{ReLU}$^2$ / \texttt{Nemotron} / gated-sparse FFN), it locks the zero-sync Metal skip path ($0.3865\,\text{ms}$ vs.\ $0.5155\,\text{ms}$ = $\mathbf{1.334\times}$ at $\sim 82\%$ sparsity, up to $\mathbf{2.063\times}$ at $95\%$).
+\end{proposition}
+
+\section{Pre-Log Linear-STFT Acoustic Cancellation (\texttt{sdq\_mlx/audio.py})}
+Let framed STFT power of speech plus uncorrelated stationary fan/HVAC noise obey $P_{\text{raw}}(t, f) \approx P_S(t, f) + P_V(f)$, projected onto wide triangular Mel filters $W \in \R_{\ge 0}^{F \times M_{\text{mel}}}$ with $L_{\text{raw}}(t, m) = \log\bigl(1 + (P_{\text{raw}} W)_{t,m}\bigr)$.
+
+\begin{theorem}[The Post-Log Mel Subtraction SNR Trap]
+Subtracting background log-Mel power $L_V(m) = \log\bigl(1 + (P_V W)_m\bigr)$ after Mel integration yields
+\begin{equation}
+  L_{\mathrm{raw}}(t, m) - L_V(m) \;=\; \log\Bigl(1 + \frac{(P_S W)_{t,m}}{1 + (P_V W)_m}\Bigr).
+\end{equation}
+Whenever a wide Mel bin $m$ integrates a strong narrowband fan harmonic $(P_V W)_m \gg 1$ alongside an adjacent speech formant at STFT bin $f_s \ne f_v$, post-log subtraction attenuates the target speech energy inside bin $m$ by $(1 + (P_V W)_m)^{-1} \ll 1$. Cancelling $\widehat{P}_V(f)$ in narrowband linear STFT power via $\widehat{P}_S(t, f) = \frac{1}{\beta}\log\bigl(1 + e^{\beta(P_{\mathrm{raw}}(t, f) - \alpha\widehat{P}_V(f))}\bigr)$ \emph{upstream} of $W$ and $\operatorname{log1p}$ eliminates the $(1 + (P_V W)_m)$ denominator completely ($+4.69\,\text{dB}$ to $+15.2\,\text{dB}$ Mel SNR gain in $0.40\,\text{ms}$ on Apple M5).
+\end{theorem}
+\begin{proof}
+Follows directly from $\log(1 + a + b) - \log(1 + b) = \log\bigl(1 + \frac{a}{1+b}\bigr)$ and non-orthogonality of overlapping triangular Mel filters $W_{f_s, m} W_{f_v, m} > 0$.
+\end{proof}
+
+\end{document}

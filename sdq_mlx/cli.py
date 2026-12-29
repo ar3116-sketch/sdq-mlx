@@ -2,10 +2,14 @@
 Command-line interface & reproducible Apple Silicon benchmark suite for `sdq-mlx`.
 
 Usage:
+  sdq-mlx serve [mlx-community/Qwen3.5-0.8B-4bit] [--port 8080] [--adapter my_lora.safetensors]
+  sdq-mlx finetune --model <model> --data <train.jsonl_or_dir> -o my_lora.safetensors
+  sdq-mlx bench-all
+  sdq-mlx bench-engram
   sdq-mlx bench-kernels
-  sdq-mlx bench-inference [--model mlx-community/Qwen2.5-Coder-0.5B-Instruct-4bit]
-  sdq-mlx bench-memory    [--depths 4,8,16,24,48]
-  sdq-mlx cartridge       --file <path> -o cartridge.safetensors
+  sdq-mlx bench-memory [--depths 4,8,16,24,48,64]
+  sdq-mlx cartridge --file <path> -o cartridge.safetensors
+  sdq-mlx report --note "what happened"
 """
 
 from __future__ import annotations
@@ -266,9 +270,210 @@ def cmd_cartridge(args) -> None:
     print(f"Saved Memory Cartridge ({nbytes / 1024:.1f} KB) to {args.output}")
 
 
+def _load_finetune_token_sequences(data_path: Path, tokenizer, seq_len: int) -> List[List[int]]:
+    """Loads `.jsonl` (messages / prompt+completion / text), single file, or directory into token chunks."""
+    texts: List[str] = []
+    if data_path.is_dir():
+        for fp in sorted(data_path.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in (".jsonl", ".txt", ".md", ".py", ".ts", ".js", ".rs", ".c", ".cpp"):
+                if fp.suffix.lower() == ".jsonl":
+                    for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if "messages" in obj and hasattr(tokenizer, "apply_chat_template"):
+                            try:
+                                texts.append(tokenizer.apply_chat_template(obj["messages"], tokenize=False, enable_thinking=False))
+                            except TypeError:
+                                texts.append(tokenizer.apply_chat_template(obj["messages"], tokenize=False))
+                        elif "prompt" in obj and "completion" in obj:
+                            texts.append(f"{obj['prompt']}\n{obj['completion']}")
+                        elif "text" in obj:
+                            texts.append(str(obj["text"]))
+                else:
+                    texts.append(fp.read_text(encoding="utf-8", errors="ignore"))
+    elif data_path.suffix.lower() == ".jsonl":
+        for line in data_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if "messages" in obj and hasattr(tokenizer, "apply_chat_template"):
+                try:
+                    texts.append(tokenizer.apply_chat_template(obj["messages"], tokenize=False, enable_thinking=False))
+                except TypeError:
+                    texts.append(tokenizer.apply_chat_template(obj["messages"], tokenize=False))
+            elif "prompt" in obj and "completion" in obj:
+                texts.append(f"{obj['prompt']}\n{obj['completion']}")
+            elif "text" in obj:
+                texts.append(str(obj["text"]))
+    else:
+        texts.append(data_path.read_text(encoding="utf-8"))
+
+    windows: List[List[int]] = []
+    target_len = seq_len + 1
+    stride = max(16, seq_len // 2)
+    for t in texts:
+        ids = [int(x) for x in tokenizer.encode(t)]
+        if len(ids) >= target_len:
+            for st in range(0, len(ids) - target_len + 1, stride):
+                windows.append(ids[st : st + target_len])
+        elif len(ids) >= 16:
+            windows.append(ids)
+    if not windows:
+        raise ValueError(f"No training sequences (>=16 tokens) found in {data_path}")
+    return windows
+
+
+def cmd_finetune(args) -> Dict:
+    """
+    Swap-free O(1)-depth 4-bit LoRA fine-tuning CLI for 16GB/24GB+ Apple Silicon Macs.
+    """
+    _inject_ssl()
+    from mlx_lm import load
+    from .bleeding_edge import register_bleeding_edge_mlx_models
+    from .inference import attach_multi_lora_bank
+    from .trainer import SDQLLMTrainer
+
+    register_bleeding_edge_mlx_models()
+    t_load0 = time.perf_counter()
+    model, tokenizer = load(args.model)
+    targets = tuple(x.strip() for x in args.targets.split(",") if x.strip())
+    ctrl = attach_multi_lora_bank(
+        model,
+        num_slots=1,
+        rank=args.rank,
+        alpha=float(args.rank * 2),
+        target_proj_names=targets,
+    )
+    trainer = SDQLLMTrainer(
+        model,
+        ctrl,
+        slot=0,
+        mode="sdq_split",
+        sigma=args.sigma,
+        lr=args.lr,
+        num_probes=args.probes,
+        antithetic=True,
+    )
+
+    windows = _load_finetune_token_sequences(Path(args.data), tokenizer, seq_len=args.seq_len)
+    if len(windows) >= 4 and args.val_split > 0:
+        n_val = max(1, int(round(len(windows) * args.val_split)))
+        train_wins = windows[:-n_val]
+        val_wins = windows[-n_val:]
+    else:
+        train_wins = windows
+        val_wins = windows[:1]
+
+    def _eval_loss(seqs: List[List[int]]) -> float:
+        losses = []
+        for s_ids in seqs[:8]:
+            arr = mx.array([s_ids], dtype=mx.int32)
+            lg = model(arr[:, :-1]).astype(mx.float32)
+            ce = mx.mean(nn.losses.cross_entropy(lg, arr[:, 1:]))
+            mx.eval(ce)
+            losses.append(float(ce.item()))
+        return float(np.mean(losses))
+
+    init_train = _eval_loss(train_wins)
+    init_val = _eval_loss(val_wins)
+    dev = mx.device_info()
+    print(f"=== sdq-mlx O(1)-Depth 4-Bit LoRA Fine-Tuner on {dev.get('device_name')} ===")
+    print(
+        f"  Model: {args.model} | Wrapped layers: {len(ctrl.modules)} | Rank: {args.rank} | "
+        f"Probes: {args.probes} (antithetic) | Train chunks: {len(train_wins)} | Val chunks: {len(val_wins)}"
+    )
+    print(f"  Initial loss -> train: {init_train:.4f} nats | val: {init_val:.4f} nats (loaded in {time.perf_counter()-t_load0:.1f}s)")
+
+    history = []
+    t_train0 = time.perf_counter()
+    for step_idx in range(args.steps):
+        seq = train_wins[step_idx % len(train_wins)]
+        batch = mx.array([seq], dtype=mx.int32)
+        m = trainer.step(batch)
+        should_log = (step_idx == 0) or ((step_idx + 1) % max(1, args.eval_every) == 0) or (step_idx + 1 == args.steps)
+        val_l = _eval_loss(val_wins) if should_log else None
+        row = {
+            "step": m.step,
+            "train_loss": round(m.clean_loss, 4),
+            "val_loss": round(val_l, 4) if val_l is not None else None,
+            "sharpness": round(m.sharpness_trace, 4),
+            "vetoed": m.vetoed,
+            "peak_delta_mem_mb": round(m.peak_delta_mem_mb, 2),
+            "active_mem_mb": round(m.active_mem_mb, 2),
+            "step_ms": round(m.step_ms, 1),
+        }
+        history.append(row)
+        if should_log:
+            print(
+                f"  step {m.step:3d}/{args.steps} | train={m.clean_loss:.4f} | val={val_l:.4f} | "
+                f"active_ram={m.active_mem_mb:.0f} MB (+{m.peak_delta_mem_mb:.0f} MB step) | {m.step_ms:.0f} ms"
+            )
+
+    total_s = time.perf_counter() - t_train0
+    final_train = _eval_loss(train_wins)
+    final_val = _eval_loss(val_wins)
+    nbytes = trainer.save_cartridge(args.output)
+    print(
+        f"\nSaved {nbytes / 1024:.1f} KB LoRA adapter -> {args.output} in {total_s:.1f}s "
+        f"(train {init_train:.4f} -> {final_train:.4f}, val {init_val:.4f} -> {final_val:.4f})"
+    )
+    print(f"Serve immediately in Cursor / Cline / OpenAI SDK with:\n  sdq-mlx serve {args.model} --adapter {args.output}")
+    summary = {
+        "model": args.model,
+        "output": args.output,
+        "adapter_kb": round(nbytes / 1024.0, 1),
+        "steps": args.steps,
+        "rank": args.rank,
+        "probes": args.probes,
+        "total_wall_clock_s": round(total_s, 2),
+        "init_train_loss": round(init_train, 4),
+        "final_train_loss": round(final_train, 4),
+        "init_val_loss": round(init_val, 4),
+        "final_val_loss": round(final_val, 4),
+        "max_active_mem_mb": round(max(r["active_mem_mb"] for r in history), 1),
+        "max_step_delta_mem_mb": round(max(r["peak_delta_mem_mb"] for r in history), 1),
+        "history": history,
+    }
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="sdq-mlx", description="SDQ & Delta Inference/Training for Apple Silicon")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_srv = sub.add_parser(
+        "serve",
+        help="Start drop-in OpenAI-compatible local server (/v1/chat/completions) for Cursor, Cline, Roo, OpenWebUI",
+    )
+    p_srv.add_argument("model", nargs="?", default="mlx-community/Qwen3.5-0.8B-4bit", help="Hugging Face or local MLX model")
+    p_srv.add_argument("--host", type=str, default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8080)
+    p_srv.add_argument("--adapter", type=str, default=None, help="Optional .safetensors LoRA cartridge to hot-load")
+    p_srv.add_argument("--no-delta-prefill", action="store_true", help="Disable stateful Delta-Prefill KV surgery")
+    p_srv.add_argument("--no-speculative", action="store_true", help="Disable Zero-RAM Prompt-Lookup speculative decode")
+
+    p_ft = sub.add_parser(
+        "finetune",
+        help="Swap-free O(1)-depth 4-bit LoRA fine-tuning CLI (fits larger models on 16GB/24GB Macs without OOM)",
+    )
+    p_ft.add_argument("--model", type=str, default="mlx-community/Qwen3.5-0.8B-4bit")
+    p_ft.add_argument("--data", type=str, required=True, help="Path to .jsonl, text/code file, or directory")
+    p_ft.add_argument("-o", "--output", type=str, default="sdq_lora_adapter.safetensors")
+    p_ft.add_argument("--steps", type=int, default=40)
+    p_ft.add_argument("--rank", type=int, default=8)
+    p_ft.add_argument("--probes", type=int, default=8)
+    p_ft.add_argument("--lr", type=float, default=1.5e-3)
+    p_ft.add_argument("--sigma", type=float, default=1e-4)
+    p_ft.add_argument("--seq-len", type=int, default=256)
+    p_ft.add_argument("--val-split", type=float, default=0.2)
+    p_ft.add_argument("--eval-every", type=int, default=5)
+    p_ft.add_argument("--targets", type=str, default="q_proj,v_proj")
+    p_ft.add_argument("--json-out", type=str, default=None)
 
     p_k = sub.add_parser("bench-kernels", help="Run Apple Silicon Metal & NAX split-kernel benchmarks")
     p_k.add_argument("--json-out", type=str, default=None)
@@ -313,7 +518,20 @@ def main() -> None:
     p_rep.add_argument("--out", type=str, default=None, help="Optional local path to save the Markdown report")
 
     args = parser.parse_args()
-    if args.cmd == "bench-kernels":
+    if args.cmd == "serve":
+        from .server import run_openai_server
+
+        run_openai_server(
+            model_id=args.model,
+            host=args.host,
+            port=args.port,
+            adapter_path=args.adapter,
+            enable_delta_prefill=not args.no_delta_prefill,
+            enable_speculative=not args.no_speculative,
+        )
+    elif args.cmd == "finetune":
+        cmd_finetune(args)
+    elif args.cmd == "bench-kernels":
         res = cmd_bench_kernels(args)
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(res, indent=2))

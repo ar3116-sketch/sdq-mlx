@@ -25,6 +25,10 @@ from .report import (
     generate_offline_feedback_report,
     sanitize_diagnostic_text,
 )
+from .server import (
+    SDQOpenAIEngine,
+    run_openai_server,
+)
 from .inference import (
     DeltaPrefillSession,
     DeltaPrefillStats,
@@ -101,4 +105,6 @@ __all__ = [
     "SDQLLMTrainer",
     "SDQStepMetrics",
     "DormantCartridgeRouter",
+    "SDQOpenAIEngine",
+    "run_openai_server",
 ]

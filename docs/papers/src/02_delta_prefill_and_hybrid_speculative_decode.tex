@@ -1,0 +1,90 @@
+\documentclass[11pt]{article}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\setmonofont{Menlo}[Scale=0.83]
+\usepackage{amsmath,booktabs,geometry,graphicx,hyperref}
+\geometry{letterpaper, margin=0.85in}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\sloppy
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\newenvironment{proof}{\noindent\textit{Proof.}\ }{\hfill\rule{1.25ex}{1.25ex}\par\smallskip}
+\newcommand{\R}{\mathbf{R}}
+\newcommand{\Z}{\mathbf{Z}}
+\newcommand{\E}{\mathbf{E}}
+\newcommand{\defn}{\equiv}
+\newcommand{\norm}[1]{\|#1\|}
+\newcommand{\abs}[1]{|#1|}
+\newcommand{\ip}[2]{\langle #1, #2 \rangle}
+\hypersetup{
+  hidelinks,
+  pdfauthor={ar3116-sketch}
+}
+\DeclareFontShape{OMX}{cmex}{m}{n}{<-> cmex10}{}
+
+\hypersetup{pdftitle={Delta-Prefill KV-Cache Surgery, Multi-Edit Drift Bounds, and Hybrid Speculative Decoding}}
+\begin{document}
+\title{\textbf{Technical Note 2: Delta-Prefill KV-Cache Surgery, Multi-Edit Drift Bounds,\\and Hybrid Recurrent-State Speculative Decoding}}
+\author{\texttt{sdq-mlx} Mathematical Specification (\texttt{sdq\_mlx/inference.py}, \texttt{sdq\_mlx/server.py})\\\texttt{https://github.com/ar3116-sketch/sdq-mlx}}
+\date{December 2026}
+\maketitle
+
+\begin{abstract}
+Standard LLM prefix caching invalidates $100\%$ of cached Key-Value (KV) states downstream of an edit point $p$, forcing $\mathcal{O}(N_{\text{new}} - p)$ full Transformer layer evaluations whenever an IDE coding agent (Cursor, Cline, Roo Code, or \texttt{dsh}) modifies lines near the top of a file. We formalize \textbf{Delta-Prefill} (\texttt{DeltaPrefillSession}), a 4-span KV-cache surgery algorithm that exploits the orthogonal group homomorphism of Rotary Position Embeddings (RoPE) to shift unchanged interior suffix keys in $\mathcal{O}(1)$ GEMMs, paired with a drift-bounded periodic partial-refresh policy ($C_{\max} = 4$ consecutive edits) that achieves $12/12$ ($100\%$) exact top-1 token parity with bounded KL divergence ($\le 0.0041\,\text{nats}$). Second, we prove why hybrid linear-recurrence models (\texttt{Qwen3.5} \texttt{GatedDeltaNet} / \texttt{ArraysCache}) cannot trim rejected speculative draft tokens backwards, and derive an exact zero-RAM prompt-lookup speculative decoder with adaptive creative-prose backoff.
+\end{abstract}
+
+\section{Token-Diff Partition and RoPE Group Structure}
+Let $T^{\text{old}} = (t_0,\dots,t_{N_{\text{old}}-1})$ and $T^{\text{new}} = (t'_0,\dots,t'_{N_{\text{new}}-1})$ be consecutive prompts. In $\mathcal{O}(\min(N_{\text{old}}, N_{\text{new}}))$ time, \texttt{compute\_token\_diff} computes longest common prefix $p \ge 0$, longest non-overlapping common suffix $s \ge 0$, net positional displacement $\Delta_{\text{pos}} \defn N_{\text{new}} - N_{\text{old}} \in \Z$, and edited span $[p, e_{\text{new}})$ where $e_{\text{new}} = N_{\text{new}} - s$.
+
+For rotary dimension $d_{\text{rope}}$ (even) with frequencies $\theta_k = \text{base}^{-2k/d_{\text{rope}}}$, the RoPE operator at position $m \in \Z$ is the block-diagonal orthogonal matrix
+\begin{equation}
+  \mathcal{R}(m) \;=\; \operatorname{diag}\bigl(R_0(m), \dots, R_{d_{\text{rope}}/2 - 1}(m)\bigr), \qquad
+  R_k(m) \;=\;
+  \begin{pmatrix}
+    \cos(m\theta_k) & -\sin(m\theta_k) \\
+    \sin(m\theta_k) & \phantom{-}\cos(m\theta_k)
+  \end{pmatrix} \in \mathrm{SO}(2).
+\end{equation}
+
+\begin{proposition}[Exact $O(1)$ Delta-RoPE Key Shift \& Relative Suffix Invariance]
+For all positions $i, j \in \Z$ and shift $\Delta_{\mathrm{pos}} \in \Z$, $\mathcal{R}$ is a group homomorphism $(\Z, +) \to \mathrm{SO}(d_{\mathrm{rope}})$ satisfying:
+\begin{enumerate}
+  \item \textbf{Uniform Key Rotation:} Rotating an already-cached key $K_j^{\mathrm{old}} = \mathcal{R}(j)\,k_j$ by $\Delta_{\mathrm{pos}}$ yields the exact rotated key at new position $j' = j + \Delta_{\mathrm{pos}}$ without recomputing $k_j = W_K h_j$:
+  \begin{equation}
+    \mathcal{R}(\Delta_{\mathrm{pos}})\,K_j^{\mathrm{old}} \;=\; \mathcal{R}(\Delta_{\mathrm{pos}})\mathcal{R}(j)\,k_j \;=\; \mathcal{R}(j + \Delta_{\mathrm{pos}})\,k_j.
+  \end{equation}
+  \item \textbf{Suffix-to-Suffix Attention Invariance:} For suffix tokens at old indices $i \ge j$ shifted to $i' = i + \Delta_{\mathrm{pos}}$ and $j' = j + \Delta_{\mathrm{pos}}$ with unchanged pre-RoPE vectors $(q_i, k_j)$,
+  \begin{equation}
+    \ip{\mathcal{R}(i')q_i}{\mathcal{R}(j')k_j} \;=\; q_i^\top \mathcal{R}(i')^\top \mathcal{R}(j') k_j \;=\; q_i^\top \mathcal{R}(j - i) k_j.
+  \end{equation}
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+Follows directly from $R_k(\Delta_{\text{pos}})R_k(j) = R_k(j + \Delta_{\text{pos}})$, $R_k(i')^\top = R_k(-i')$, and $(j + \Delta_{\text{pos}}) - (i + \Delta_{\text{pos}}) = j - i$. In \texttt{rotate\_cached\_keys\_delta\_rope}, reshaping $[B, H_{\text{kv}}, L_{\text{froz}}, D] \to [B H_{\text{kv}} L_{\text{froz}}, 1, 1, D]$ pins every vector's local index to $0$, applying $\mathcal{R}(\Delta_{\text{pos}})$ uniformly in one fused \texttt{mx.fast.rope(..., offset=delta\_pos)} Metal dispatch.
+\end{proof}
+
+\section{Four-Span KV-Cache Surgery \& Multi-Edit Drift-Bounded Refresh}
+Whenever $s > W + T_{\text{tail}} + 32$ ($W = 128$, $T_{\text{tail}} = 16$), \texttt{DeltaPrefillSession} partitions $[0, N_{\text{new}})$ with $a = \min(e_{\text{new}} + W, N_{\text{new}} - T_{\text{tail}})$ and $\tau = N_{\text{new}} - T_{\text{tail}}$ into four contiguous spans:
+\begin{itemize}
+  \item \textbf{Span 1 $[0, p)$:} Unchanged prefix (KV reused as-is, $0$ GEMMs, exact).
+  \item \textbf{Span 2 $[p, a)$:} Edited span plus local syntactic window $W$ (exact causal GEMM refresh).
+  \item \textbf{Span 3 $[a, \tau)$:} Frozen interior suffix ($0$ GEMMs; keys rotated via $\mathcal{R}(\Delta_{\text{pos}})$).
+  \item \textbf{Span 4 $[\tau, N_{\text{new}})$:} Final query tail $T_{\text{tail}}$ (exact causal GEMM refresh attending over updated $[0, N_{\text{new}})$).
+\end{itemize}
+
+\textbf{Multi-Edit Drift Bound \& Periodic Partial Refresh:} Because Span 3 tokens retain pre-RoPE values computed prior to upstream edits, $m$ consecutive mid-file edits accumulate value perturbation bounded by $\sum_{r=1}^m \beta_r$, where $\beta_r$ is causal attention mass placed beyond distance $W$ onto edit $r$. To guarantee drift cannot accumulate across long editing sessions, \texttt{DeltaPrefillSession} enforces two invariants:
+\begin{equation}
+  c_{\text{edits}} \;\le\; C_{\max} \; (\text{default } 4) \qquad\text{and}\qquad
+  \sum_{r=1}^{c_{\text{edits}}} |E_r| \;\le\; \rho_{\max} \cdot s \; (\text{default } \rho_{\max} = 0.22).
+\end{equation}
+On edit $C_{\max} + 1$ (or large structural rewrites), \texttt{update\_on\_edit} trims the KV cache back only to $p_{\text{clean}} = \min_{1 \le r \le c_{\text{edits}}} p_r$---preserving $100\%$ of the clean prefix $[0, p_{\text{clean}})$---and runs an exact suffix refresh that resets $D_{\text{KL}}(p_{\text{exact}} \,\|\, p_{\text{delta}}) = 0.000000$. Across a 12-edit sequential coding benchmark on Apple M5 ($3{,}200$ tokens), this achieves $\mathbf{12/12}$ ($\mathbf{100\%}$) exact top-1 greedy token agreement with $\max D_{\text{KL}} = 0.0041\,\text{nats}$ while cutting edit TTFT to $20\text{--}23\,\text{ms}$ ($11.0\times\text{--}11.8\times$ speedup on delta steps; up to $\mathbf{29.99\times}$ at $7{,}174$ tokens: $46.6\,\text{ms}$ vs.\ $1{,}398.1\,\text{ms}$).
+
+\section{Hybrid \texttt{ArraysCache} Snapshotting \& Creative-Prose Backoff}
+In hybrid linear-recurrence layers (\texttt{Qwen3.5} \texttt{GatedDeltaNet}), recurrent state updates obey $S_t = S_{t-1}(\alpha_t I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$. Because $M_t = \alpha_t I - \beta_t k_t k_t^\top$ has determinant $\alpha_t^{d_k-1}(\alpha_t - \beta_t \norm{k_t}_2^2)$ (which can vanish or amplify backward rounding noise by $\alpha_t^{-r}$), rejected draft tokens cannot be algebraically unrolled (\texttt{ArraysCache.is\_trimmable() == False}).
+
+\texttt{PromptLookupSpeculativeDecoder} snapshots the fixed-size recurrent tensors $\{(S_n^{(\ell)}, C_n^{(\ell)})\}$ prior to $M = K + 1 \le 13$ batched verification on the M5 latency plateau ($1.48\times\text{--}1.66\times$ speedup on code/JSON with $64/64$ exact greedy parity). Furthermore, in \texttt{sdq-mlx serve}, cloning a working cache before \texttt{Qwen3.5}'s ephemeral \texttt{<think>} generation tag preserves $100\%$ multi-turn prefix reuse ($1{,}540$ cached tokens, cutting Turn-2 HTTP SSE TTFT from $779.0\,\text{ms} \to \mathbf{24.6\,\text{ms}}$). On novel creative prose with low n-gram overlap, \textbf{Adaptive Zero-Overlap Backoff} detects $2$ consecutive zero-accept verifications and restricts speculation to $4$-gram matches ($K \le 4$) for an $8$-step cooldown window, preventing wasted verification passes.
+
+\end{document}
